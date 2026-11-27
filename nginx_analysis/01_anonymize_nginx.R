@@ -1,22 +1,23 @@
-# anonymize_nginx.R
+# 01_anonymize_nginx.R
 #
-# Step 0 of the nginx analysis: turn a raw nginx access log into an anonymized
+# Step 1 of the nginx analysis: turn a raw nginx access log into an anonymized
 # table. Everything that needs a real IP address happens here (location
 # lookup, network owner, campus flag), then each IP is replaced by a salted
-# hash and dropped. nginx_analysis.qmd only ever reads the output of this
-# script, never the raw log.
+# hash and dropped. Nothing after this script ever reads the raw log.
 #
 # Run once per new log, from anywhere:
-#   Rscript nginx_analysis/anonymize_nginx.R data_sets/nginx_log_10_24_2026.txt
-# (the log path is relative to nginx_analysis/; it defaults to the newest
-#  nginx_log_*.txt in data_sets/)
+#   Rscript nginx_analysis/01_anonymize_nginx.R [nginx_log_10_24_2026.txt]
+# (the log defaults to the newest nginx_log_*.txt in the raw-log folder)
 #
-# Needs, all in nginx_analysis/data_sets/ (gitignored):
-#   - the raw log, nginx_log_*.txt
-#   - DB-IP Lite databases (CC BY 4.0, https://db-ip.com), monthly downloads:
+# Folders come from paths.R (default nginx_analysis/data_sets/, gitignored):
+#   - raw-log folder (NGINX_RAW_DIR): the raw log, nginx_log_*.txt
+#   - geo folder (GEO_DB_DIR): DB-IP Lite databases (CC BY 4.0,
+#     https://db-ip.com), monthly downloads:
 #       https://download.db-ip.com/free/dbip-city-lite-YYYY-MM.csv.gz
 #       https://download.db-ip.com/free/dbip-asn-lite-YYYY-MM.csv.gz
-# and a secret salt in your user ~/.Renviron (never in the repo):
+#   - output folder (IDEP_DATA_OUT): where the anonymized .rds is written
+# and a secret salt in your user ~/.Renviron (never in the repo; on Windows
+# that's C:\Users\<you>\Documents\.Renviron):
 #   IDEP_IP_SALT=<64 random hex characters>
 # Create it once with
 #   salt <- paste(openssl::rand_bytes(32), collapse = "")
@@ -25,7 +26,7 @@
 # then restart R. Keep the same salt for every log so the same IP always gets
 # the same ID; a new salt changes every ID.
 #
-# Writes data_sets/nginx_anon_<log date>.rds, a list of two tables:
+# Writes nginx_anon_<log date>.rds to the output folder, a list of two tables:
 #   requests: one row per request, keyed by ip_id (no IP addresses)
 #   ips:      one row per ip_id with location, network owner and flags
 #
@@ -48,34 +49,31 @@ script_dir <- local({
   if (dir.exists("nginx_analysis")) return(normalizePath("nginx_analysis"))
   normalizePath(".")
 })
-data_dir <- file.path(script_dir, "data_sets")
+source(file.path(script_dir, "paths.R"))  # raw_dir, geo_dir, data_dir, newest_file()
 
 args <- commandArgs(TRUE)
 log_path <- if (length(args)) {
-  if (file.exists(args[1])) args[1] else file.path(script_dir, args[1])
+  if (file.exists(args[1])) args[1] else file.path(raw_dir, args[1])
 } else {
-  logs <- list.files(data_dir, pattern = "^nginx_log_.*\\.txt$", full.names = TRUE)
-  if (!length(logs)) stop("No nginx_log_*.txt found in ", data_dir)
-  logs[which.max(file.mtime(logs))]
+  newest_file(raw_dir, r'(^nginx_log_.*\.txt$)')
 }
 if (!file.exists(log_path)) stop("Log not found: ", log_path)
 
-# Newest DB-IP downloads in data_sets/
-newest <- function(pattern) {
-  f <- list.files(data_dir, pattern = pattern, full.names = TRUE)
-  if (!length(f)) stop("Missing ", pattern, " in ", data_dir, " (see header for download links)")
+# Newest DB-IP downloads (the file names end in YYYY-MM, so sort by name)
+newest_db <- function(pattern) {
+  f <- list.files(geo_dir, pattern = pattern, full.names = TRUE)
+  if (!length(f)) stop("Missing ", pattern, " in ", geo_dir, " (see header for download links)")
   sort(f, decreasing = TRUE)[1]
 }
-city_db <- newest("^dbip-city-lite-.*\\.csv\\.gz$")
-asn_db  <- newest("^dbip-asn-lite-.*\\.csv\\.gz$")
+city_db <- newest_db(r'(^dbip-city-lite-.*\.csv\.gz$)')
+asn_db  <- newest_db(r'(^dbip-asn-lite-.*\.csv\.gz$)')
 
-out_path <- file.path(data_dir, sub("^nginx_log_(.*)\\.txt$", "nginx_anon_\\1.rds", basename(log_path)))
+dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+out_path <- file.path(data_dir, sub(r'(^nginx_log_(.*)\.txt$)', r'(nginx_anon_\1.rds)', basename(log_path)))
 
 # ---- Salt ------------------------------------------------------------------
 
-# R loads ~/.Renviron at start-up, but skips it when R starts in a folder that
-# has its own .Renviron, so load it explicitly if the salt isn't set yet
-if (!nzchar(Sys.getenv("IDEP_IP_SALT")) && file.exists("~/.Renviron")) readRenviron("~/.Renviron")
+# (paths.R has already loaded ~/.Renviron if R skipped it at start-up)
 salt <- Sys.getenv("IDEP_IP_SALT")
 if (nchar(salt) < 32) {
   stop("IDEP_IP_SALT is missing or too short. Create it once in ",
