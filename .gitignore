@@ -3,12 +3,23 @@
 data_sets/
 nginx_analysis/data_sets/
 telemetry_analysis/data_sets/
+data/
+raw/
 
 # Raw nginx logs anywhere in the repo
 *.log
 *.log.*
 access.log*
+nginx_log_*
 *.gz
+
+# Row-level data files (anonymized tables go to shared storage, not git)
+*.rds
+*.parquet
+
+# Private handoff notes and team guidance (team names, server observations)
+nginx_analysis/nginx_memory.rmd
+nginx_analysis/NGINX_ANONYMIZATION.md
 
 # IP-anonymization secrets and geolocation databases
 .Renviron
