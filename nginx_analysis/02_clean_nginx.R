@@ -16,6 +16,7 @@
 #   connections: one row per shared connection (ip_id), with network_type
 #   sessions:    one row per live app session, with where it came from (source)
 #   landing_visits: app landing page loads, their source and whether an app opened
+#   app_actions: uploads and downloads inside app sessions, with part of the app and type
 #   local_installs: database downloads by tools (Docker / local installs)
 #   info:        cleaning tables for the report
 #
@@ -423,6 +424,84 @@ info$source_sites <- sessions[!source %chin% c("Our own site", "Reload of an ope
                               ][order(Source, -`App sessions`)]
 rm(landing, first_req, src)
 
+# ---- features ----
+
+# What people do inside the apps. Downloads are named after the part of the
+# app they come from (iDEP 2.x: "deg-download_lfc" = DEG tab; ShinyGO:
+# "downloadEnrichment", ...). Uploads show someone loaded their own file.
+# One row per upload or download in a live app session.
+app_actions <- human[container %chin% sessions$container &
+                     grepl("/session/[^/]+/(upload|download)/", path),
+                     .(container, time,
+                       action = fifelse(grepl("/upload/", path, fixed = TRUE), "Upload", "Download"),
+                       name   = sub(r'(^.*/session/[^/]+/download/([^?#/]*).*$)', r'(\1)', path))]
+app_actions[action == "Upload", name := "(file upload)"]
+app_actions[sessions, on = "container", `:=`(app = i.app, app_group = i.app_group)]
+
+idep_tabs <- c(load_data = "Load data", pre_process = "Pre-process", clustering = "Clustering",
+               pca = "PCA", deg = "DEG", pathway = "Pathway", bicluster = "Bicluster",
+               network = "Network", genome = "Genome")
+prefix <- sub("-.*$", "", app_actions$name)
+
+app_actions[, tab := fcase(
+  action == "Upload",                                        "Load data",
+  # iDEP 2.x (and idep20): the name starts with the tab, e.g. "deg-..."
+  grepl("-", name, fixed = TRUE) & prefix %chin% names(idep_tabs),
+                                                             unname(idep_tabs[prefix]),
+  # ShinyGO
+  grepl(r'(^go\d+$)', app) & grepl("(?i)string", name, perl = TRUE),           "STRING",
+  grepl(r'(^go\d+$)', app) & grepl("(?i)network|nodes|edges", name, perl = TRUE), "Network",
+  grepl(r'(^go\d+$)', app) & grepl("(?i)tree", name, perl = TRUE),             "Tree",
+  grepl(r'(^go\d+$)', app) & grepl("(?i)enrich|barplot", name, perl = TRUE),   "Enrichment",
+  grepl(r'(^go\d+$)', app) & grepl("(?i)gene|grouping", name, perl = TRUE),    "Genes",
+  grepl(r'(^go\d+$)', app) & grepl("(?i)promoter", name, perl = TRUE),         "Promoter",
+  # Old iDEP (idep96 and earlier) use names without a tab prefix
+  grepl(r'(^idep\d+$)', app) & grepl("(?i)deg|siggene|genelists|volcano|venn", name, perl = TRUE), "DEG",
+  grepl(r'(^idep\d+$)', app) & grepl("(?i)heatmap|kmeans", name, perl = TRUE), "Clustering",
+  grepl(r'(^idep\d+$)', app) & grepl("(?i)pca", name, perl = TRUE),            "PCA",
+  grepl(r'(^idep\d+$)', app) & grepl("(?i)pathway|goterms|pgsea", name, perl = TRUE), "Pathway",
+  grepl(r'(^idep\d+$)', app) & grepl("(?i)processed|^downloaddata$|convertedcounts|edaplot|geneplot",
+                                     name, perl = TRUE),                       "Pre-process",
+  default = "Other")]
+rm(prefix)
+
+app_actions[, type := fcase(
+  action == "Upload",                                                  "Upload",
+  grepl("(?i)report", name, perl = TRUE),                              "Report",
+  grepl("(?i)code", name, perl = TRUE),                                "R code",
+  grepl(r'((?i)(^|[-_])rds$)', name, perl = TRUE),                     "R data file",
+  grepl("(?i)png|pdf|svg", name, perl = TRUE),                         "Plot",
+  grepl("(?i)plot|chart|tree|heatmap1$|selectedheatmap$|downloadpca$", name, perl = TRUE), "Plot",
+  default =                                                            "Data table")]
+app_actions[, plot_format := fcase(
+  grepl("(?i)png", name, perl = TRUE), "PNG",
+  grepl("(?i)pdf", name, perl = TRUE), "PDF",
+  grepl("(?i)svg", name, perl = TRUE), "SVG",
+  default = NA_character_)]
+
+# How far each session got (iDEP 2.x: the Pre-process and DEG tabs send
+# their gene tables to the browser, so "reached" also counts people who only
+# looked). Pathway and later tabs only show up through downloads.
+steps <- human[container %chin% sessions$container, .(
+  uploaded           = any(kind == "Upload"),
+  reached_preprocess = any(grepl("/(dataobj|download)/pre_process-", path)),
+  reached_deg        = any(grepl("/(dataobj|download)/deg-", path)),
+  reached_pathway    = any(grepl("/(dataobj|download)/pathway-", path)),
+  downloaded         = any(kind == "Download" & grepl("/session/[^/]+/download/", path))),
+  by = container]
+sessions[steps, on = "container", `:=`(
+  uploaded = i.uploaded, reached_preprocess = i.reached_preprocess, reached_deg = i.reached_deg,
+  reached_pathway = i.reached_pathway, downloaded = i.downloaded)]
+rm(steps)
+
+info$features_check <- data.table(
+  Check = c("In-app downloads", "Downloads assigned to a part of the app"),
+  Value = c(format(app_actions[action == "Download", .N], big.mark = ","),
+            percent(app_actions[action == "Download", mean(tab != "Other")], accuracy = 0.1)))
+info$feature_names <- app_actions[action == "Download", .(Sessions = uniqueN(container)),
+                                  by = .(App = app_group, `Part of the app` = tab, Type = type,
+                                         `Download name` = name)][order(App, `Part of the app`, -Sessions)]
+
 # ---- local-installs ----
 
 # People who run iDEP on their own machine (Docker image or local R install)
@@ -472,6 +551,7 @@ saveRDS(list(requests       = requests,
              connections    = connections,
              sessions       = sessions,
              landing_visits = landing_visits,
+             app_actions    = app_actions,
              local_installs = local_installs,
              info        = info,
              source      = list(anon_file   = basename(anon_path),

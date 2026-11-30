@@ -40,6 +40,7 @@ human       <- requests[is.na(removed_by)]
 connections <- clean$connections          # one row per shared connection (ip_id)
 sessions    <- clean$sessions             # one row per live app session
 landing_visits <- clean$landing_visits    # landing page loads and their source
+app_actions <- clean$app_actions          # uploads and downloads inside app sessions
 local_installs <- clean$local_installs    # tool downloads of the database
 info        <- clean$info                # cleaning tables from 02_clean_nginx.R
 ```
@@ -215,6 +216,33 @@ from a source, how many led to an app session within 10 minutes.
 #| eval: false
 ```
 
+### What people do inside the apps
+
+Every file someone downloads from an app has a name, and the name says
+which part of the app it came from. In iDEP 2.x (and idep20) the name starts
+with the tab: `deg-download_lfc` is from the DEG tab, `pathway-report` from
+Pathway. ShinyGO and the old idep96 use their own names
+(`downloadEnrichment`, `download.DEG.data`, ...), which a short list maps to
+parts of the app. Each download also gets a type: data table, plot (PNG, PDF
+or SVG), report, R code, or R data file. Uploads show that someone loaded a
+file of their own; what was in it isn't visible.
+
+Each session also gets how far it got in iDEP 2.x. The Pre-process and DEG
+tabs send their gene tables to the browser, so **reached** also counts
+people who only looked. Later tabs (Pathway, ...) only show up when someone
+downloads from them.
+
+A download is a strong sign someone got something useful, but people who
+look at a plot without downloading it don't show up, so these counts are a
+floor. iDEP 2.5.0's own telemetry tracks its features in much more detail;
+what nginx adds is ShinyGO and the old iDEP versions, which telemetry
+doesn't cover.
+
+```{r}
+#| label: features
+#| eval: false
+```
+
 ### Local installs (Docker / scripts)
 
 Some people run iDEP on their own computer, from the Docker image or a
@@ -352,6 +380,96 @@ sources$dropoff <- landing_visits[, .(
   `Landing page visits`      = .N,
   `Led to an app session`    = sum(opened_app),
   `Share that opened an app` = pct(mean(opened_app))), keyby = .(Source = source)]
+```
+
+### Count features
+
+Tables for the **Features** tab. Everything is counted in **app sessions**:
+someone who clicks the same download five times counts once.
+
+```{r}
+#| label: features-tables
+#| echo: true
+#| output: false
+
+feat <- list()
+idep    <- sessions[app_group == "iDEP 2.5.0"]
+n_idep  <- nrow(idep)
+n_go    <- sessions[app_group == "ShinyGO", .N]
+
+# iDEP 2.5.0, step by step
+feat$funnel <- data.table(
+  Step = c("Opened the app", "Uploaded a file", "Reached Pre-process", "Reached DEG",
+           "Used Pathway (seen through downloads)", "Downloaded anything"),
+  `App sessions` = c(n_idep, sum(idep$uploaded), sum(idep$reached_preprocess),
+                     sum(idep$reached_deg), sum(idep$reached_pathway), sum(idep$downloaded)))
+feat$funnel[, `Share of opened` := pct(`App sessions` / n_idep)]
+
+# Downloads per part of the app, split by type (sessions)
+part_types <- function(a, n) {
+  a <- a[action == "Download"]
+  w <- dcast(a[, .(n = uniqueN(container)), by = .(tab, type)], tab ~ type,
+             value.var = "n", fill = 0)
+  tot <- a[, .(`Sessions with a download` = uniqueN(container)), by = tab]
+  w <- tot[w, on = "tab"][, `Share of app sessions` := pct(`Sessions with a download` / n)]
+  setnames(w, "tab", "Part of the app")
+  setcolorder(w, c("Part of the app", "Sessions with a download", "Share of app sessions"))
+  w[order(-`Sessions with a download`)]
+}
+feat$idep_parts    <- part_types(app_actions[app_group == "iDEP 2.5.0"], n_idep)
+feat$shinygo_parts <- part_types(app_actions[app_group == "ShinyGO"], n_go)
+
+# Most used downloads
+top_downloads <- function(g, n) {
+  app_actions[app_group == g & action == "Download",
+              .(`App sessions` = uniqueN(container)),
+              by = .(Download = name, `Part of the app` = tab, Type = type)
+              ][order(-`App sessions`)][1:25][, `Share of app sessions` := pct(`App sessions` / n)]
+}
+feat$idep_top    <- top_downloads("iDEP 2.5.0", n_idep)
+feat$shinygo_top <- top_downloads("ShinyGO", n_go)
+
+# Plot formats: sessions that downloaded a plot as PNG / PDF / SVG
+plots <- app_actions[type == "Plot" & app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")]
+feat$plot_formats <- plots[, .(
+  `Sessions with a plot download` = uniqueN(container),
+  PNG = uniqueN(container[plot_format %chin% "PNG"]),
+  PDF = uniqueN(container[plot_format %chin% "PDF"]),
+  SVG = uniqueN(container[plot_format %chin% "SVG"]),
+  `PDF or SVG (share)` = pct(uniqueN(container[plot_format %chin% c("PDF", "SVG")]) /
+                               uniqueN(container))), keyby = .(App = app_group)]
+
+# Old iDEP vs 2.5.0: share of sessions that downloaded from each main tab
+main_tabs <- c("Pre-process", "Clustering", "PCA", "DEG", "Pathway")
+versions <- sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)")]
+versions[, Version := fifelse(app %chin% c("idep250", "idep20", "idep96"), app, "other old iDEP")]
+used <- unique(app_actions[action == "Download" & tab %chin% main_tabs &
+                           container %chin% versions$container, .(container, tab)])
+used[versions, on = "container", Version := i.Version]
+feat$versions <- versions[, .(`App sessions` = .N,
+                              `Uploaded a file` = pct(mean(uploaded)),
+                              `Downloaded anything` = pct(mean(downloaded))), by = Version]
+for (t in main_tabs) {
+  k <- used[tab == t, .(n = .N), by = Version]
+  feat$versions[k, on = "Version", (t) := n]
+  feat$versions[is.na(get(t)), (t) := 0L]
+  feat$versions[, (t) := pct(get(t) / `App sessions`)]
+}
+setorder(feat$versions, -`App sessions`)
+
+# By type of network
+feat$idep_network <- idep[, .(
+  `App sessions`        = .N,
+  `Uploaded a file`     = pct(mean(uploaded)),
+  `Reached Pre-process` = pct(mean(reached_preprocess)),
+  `Reached DEG`         = pct(mean(reached_deg)),
+  `Used Pathway`        = pct(mean(reached_pathway)),
+  `Downloaded anything` = pct(mean(downloaded))), by = .(`Network type` = network_type)][order(-`App sessions`)]
+feat$shinygo_network <- sessions[app_group == "ShinyGO", .(
+  `App sessions`        = .N,
+  `Downloaded anything` = pct(mean(downloaded)),
+  `Downloaded a plot`   = pct(mean(container %chin% app_actions[type == "Plot", container]))),
+  by = .(`Network type` = network_type)][order(-`App sessions`)]
 ```
 
 ### Cross-check with telemetry
@@ -573,6 +691,24 @@ kable(info$source_sites, format.args = list(big.mark = ","))
 
 </details>
 
+### Features: naming downloads
+
+How many in-app downloads could be placed in a part of the app:
+
+```{r}
+#| echo: false
+kable(info$features_check)
+```
+
+<details><summary>Every download name, its part of the app and type</summary>
+
+```{r}
+#| echo: false
+kable(info$feature_names, format.args = list(big.mark = ","))
+```
+
+</details>
+
 ### Local installs (Docker / scripts)
 
 Database downloads by tools such as `curl`, counted apart from the
@@ -738,6 +874,103 @@ sessions on this server: the app then runs on their own machine.
 ```{r}
 #| echo: false
 kable(areas$local_installs, format.args = list(big.mark = ","))
+```
+
+## Features
+
+What people do inside the apps, after bot removal (Oct 15–25, 2026).
+Everything is counted in **app sessions**. The signals are the files people
+download (each named after the part of the app it came from), file uploads,
+and for iDEP 2.x the gene tables of the Pre-process and DEG tabs. A
+download is a strong sign someone got something useful, but people who
+only look at a result don't download it, so these are **floors**, not
+totals. iDEP 2.5.0's own telemetry has much more detail on its features;
+nginx also covers ShinyGO and the old iDEP versions.
+
+### iDEP 2.5.0, step by step
+
+How far iDEP 2.5.0 sessions got. **Reached** Pre-process and DEG counts
+sessions whose gene table loaded (looking is enough). Pathway only shows up
+through its downloads, so its count is low.
+
+```{r}
+#| echo: false
+kable(feat$funnel, format.args = list(big.mark = ","))
+```
+
+### iDEP 2.5.0: downloads by tab
+
+Sessions that downloaded something from each tab, and what kind of file
+(sessions per type; one session can download several types).
+
+```{r}
+#| echo: false
+kable(feat$idep_parts, format.args = list(big.mark = ","))
+```
+
+<details><summary>Top 25 iDEP 2.5.0 downloads</summary>
+
+```{r}
+#| echo: false
+kable(feat$idep_top, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### ShinyGO: downloads by part of the app
+
+ShinyGO has no uploads (gene lists are pasted in), so downloads are the
+only signal.
+
+```{r}
+#| echo: false
+kable(feat$shinygo_parts, format.args = list(big.mark = ","))
+```
+
+<details><summary>Top 25 ShinyGO downloads</summary>
+
+```{r}
+#| echo: false
+kable(feat$shinygo_top, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### Plot formats
+
+Sessions that downloaded a plot, by format. PDF and SVG are vector formats,
+the kind journals ask for, so they hint at figures made for papers.
+
+```{r}
+#| echo: false
+kable(feat$plot_formats, format.args = list(big.mark = ","))
+```
+
+### Old iDEP vs iDEP 2.5.0
+
+Share of each version's app sessions that uploaded a file, downloaded
+anything, and downloaded from each main tab. idep96 uses different download
+names, so its tabs are matched by a short list.
+
+```{r}
+#| echo: false
+kable(feat$versions, format.args = list(big.mark = ","))
+```
+
+### By type of network
+
+iDEP 2.5.0:
+
+```{r}
+#| echo: false
+kable(feat$idep_network, format.args = list(big.mark = ","))
+```
+
+ShinyGO:
+
+```{r}
+#| echo: false
+kable(feat$shinygo_network, format.args = list(big.mark = ","))
 ```
 
 :::
