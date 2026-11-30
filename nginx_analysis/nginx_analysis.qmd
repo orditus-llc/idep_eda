@@ -39,7 +39,9 @@ requests    <- clean$requests             # every request; people = is.na(remove
 human       <- requests[is.na(removed_by)]
 connections <- clean$connections          # one row per shared connection (ip_id)
 sessions    <- clean$sessions             # one row per live app session
-info        <- clean$info                 # cleaning tables from 02_clean_nginx.R
+landing_visits <- clean$landing_visits    # landing page loads and their source
+local_installs <- clean$local_installs    # tool downloads of the database
+info        <- clean$info                # cleaning tables from 02_clean_nginx.R
 ```
 
 ::: {.panel-tabset}
@@ -146,11 +148,11 @@ JavaScript. Layers 2–4 never remove a client that had one.
 3. **Infrastructure:** private (internal) addresses, and SDSU traffic that is
    not app use (the health check, the Nessus security scanner, a fake
    "IE8 on Windows XP" monitor). SDSU lab members using the apps stay.
-4. **Behaves like a bot** (first matching reason): an old browser no one uses
-   now (Internet Explorer, Windows XP/Vista), fetched `robots.txt`, comes from
-   a cloud or hosting network (Amazon, Google Cloud, Microsoft, DigitalOcean,
-   ...), never loaded the page's own files, or sent more than 120 requests in
-   one minute.
+4. **Behaves like a bot** (first matching reason): fetched `robots.txt`,
+   never loaded the page's own files, or sent more than 120 requests in one
+   minute. An old browser or a cloud network (Amazon, Google Cloud, ...) is
+   not enough on its own, because some people run the apps from Docker
+   images or cloud machines.
 5. **App session never went live:** the container started but its websocket
    never opened, so nobody actually used the app.
 
@@ -171,11 +173,64 @@ switch address part-way, e.g. a phone moving between networks).
 Each network gets a type from its owner's name: **University / research**
 (universities, colleges, institutes and national research networks such as
 Jisc, India's National Knowledge Network, Germany's DFN, France's Renater),
-**Cloud / hosting** (the same list as the bot filter), or **Internet provider
+**Cloud / hosting** (Amazon, Google Cloud, Microsoft, DigitalOcean, ...), or **Internet provider
 / other** (home, mobile and company networks).
 
 ```{r}
 #| label: sessions
+#| eval: false
+```
+
+### Where each app session came from
+
+Opening an app starts at its landing page (`/idep/`, `/go/`, ...). The
+landing page's **referrer** is the website the person came from. Browsers
+usually send only the site, not the page, so we see "Google" but not what
+was searched, and "a Moodle" but not which course. Each app session is
+matched to the last landing page visit from the same client (shared
+connection + browser) in the 10 minutes before it started.
+
+Each site gets a category: **Search engine**, **AI assistant** (also links
+from ChatGPT that carry `utm_source=chatgpt.com` with no referrer),
+**Course site** (Moodle, Canvas, D2L, ...), **Paper / journal**, **Other
+website**, **Our own site** (split by which of our pages they came from), or
+**Direct / unknown**. Direct / unknown means no referrer: a bookmark, a
+typed address, a link in an email or PDF, a browser that hides referrers,
+or a session with no landing page visit found.
+
+A reload or "back" step to the landing page has our own page as referrer,
+which says nothing about where the person came from. These are credited to
+the same client's last other landing page visit in the 2 hours before (e.g.
+Google → reload counts as Google). Reloads with no earlier visit in those 2
+hours get their own category, **Reload of an open tab**: a tab left open and
+used again hours later, or one opened before the log started. **Our own
+site** then only means a real link from one of our pages (e.g. the lab
+homepage).
+
+The same matching also gives the **drop-off**: of all landing page visits
+from a source, how many led to an app session within 10 minutes.
+
+```{r}
+#| label: traffic-sources
+#| eval: false
+```
+
+### Local installs (Docker / scripts)
+
+Some people run iDEP on their own computer, from the Docker image or a
+local R install. To do that they download iDEP's database from this server
+with a tool (`curl`, `wget`, an R or Python script) instead of a browser.
+The bot filter removes these tools in layer 1, so they are counted here on
+their own: successful downloads of database files under `/data/`. Each file
+name shows the database version and, for single-species files, the species.
+
+We can see **that** a database was downloaded, which one, when and from
+which area. We can't see what happens next: the app then runs on their
+machine and sends nothing back to this server. A tool download also doesn't
+prove it was Docker; a script or a mirror looks the same.
+
+```{r}
+#| label: local-installs
 #| eval: false
 ```
 
@@ -220,12 +275,83 @@ areas <- list(
                               sessions[network_type == "University / research"])
 )
 
+# Local installs (database downloads by tools), by network
+areas$local_installs <- local_installs[, .(
+  Downloads       = .N,
+  `Full database` = any(what == "Full database"),
+  `Species files` = sum(!what %chin% c("Full database", "ID conversion database",
+                                       "Species list", "Other file")),
+  `Days`          = uniqueN(as.Date(time))),
+  by = .(Network = asn_org, `Network type` = network_type, Country = country)][order(-Downloads)]
+
 areas$overall <- sessions[, .(
   `App sessions`          = .N,
   `Shared connections`    = uniqueN(ip_id),
   `Returning connections` = uniqueN(ip_id[returning]),
   `Share returning`       = percent(uniqueN(ip_id[returning]) / uniqueN(ip_id), accuracy = 0.1),
   Countries               = uniqueN(country))]
+```
+
+### Count by traffic source
+
+Where app sessions came from, overall and split by app, network type and
+country. Shares are of each row's app sessions.
+
+```{r}
+#| label: sources
+#| echo: true
+#| output: false
+
+pct <- function(x) percent(x, accuracy = 0.1)
+
+# Rows = groups (e.g. each app), columns = share of sessions from each source
+source_share <- function(by_col, s = sessions) {
+  s <- droplevels(s)  # only the groups in s (all sources stay as columns)
+  s[, source := factor(source, levels = levels(sessions$source))]
+  x <- s[, .N, by = c(by_col, "source")]
+  x[, share := N / sum(N), by = by_col]
+  w <- dcast(x, as.formula(paste0("`", by_col, "` ~ source")), value.var = "share",
+             fill = 0, drop = FALSE)
+  w <- s[, .(`App sessions` = .N), by = by_col][w, on = by_col]
+  cols <- setdiff(names(w), c(by_col, "App sessions"))
+  w[, (cols) := lapply(.SD, pct), .SDcols = cols]
+  w[order(-`App sessions`)]
+}
+
+sources <- list()
+sources$overall <- sessions[, .(`App sessions` = .N, `Shared connections` = uniqueN(ip_id)),
+                            keyby = .(Source = source)][, Share := pct(`App sessions` / sum(`App sessions`))]
+
+sources$by_app     <- source_share("app_group", sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")])
+sources$by_network <- source_share("network_type")
+top_countries      <- sessions[, .N, by = country][order(-N)][1:12, country]
+sources$by_country <- source_share("country", sessions[country %chin% top_countries])
+
+# Websites, one row each (outside sites only)
+site_table <- function(s) s[, .(
+  `App sessions`       = .N,
+  `Shared connections` = uniqueN(ip_id),
+  Countries            = uniqueN(country),
+  `iDEP 2.5.0`         = sum(app_group == "iDEP 2.5.0"),
+  `Old iDEP`           = sum(app_group == "iDEP (old version)"),
+  ShinyGO              = sum(app_group == "ShinyGO")),
+  by = .(Site = source_detail)][order(-`App sessions`)]
+
+outside <- sessions[!source %chin% c("Our own site", "Reload of an open tab", "Direct / unknown")]
+sources$top_sites <- site_table(outside)[1:25]
+sources$ai        <- site_table(outside[source == "AI assistant"])
+sources$course    <- outside[source == "Course site", .(
+  `App sessions` = .N, `Shared connections` = uniqueN(ip_id),
+  Apps = paste(sort(unique(app)), collapse = ", ")),
+  by = .(Site = source_detail, Country = country)][order(-`App sessions`)]
+sources$own_site  <- sessions[source == "Our own site", .(`App sessions` = .N),
+                              by = .(`Came from` = source_detail)][order(-`App sessions`)]
+
+# Drop-off: landing page visits that led to an app session
+sources$dropoff <- landing_visits[, .(
+  `Landing page visits`      = .N,
+  `Led to an app session`    = sum(opened_app),
+  `Share that opened an app` = pct(mean(opened_app))), keyby = .(Source = source)]
 ```
 
 ### Cross-check with telemetry
@@ -298,8 +424,6 @@ info$compare_plot <- ggplot(compare, aes(day, sessions, colour = source)) +
 ```
 
 ## Data Wrangling Info
-
-What the cleaning did, step by step. Code is in the **Data Wrangling** tab.
 
 ### Does the cleaning work? nginx vs telemetry
 
@@ -405,8 +529,8 @@ Layer 4, by reason (first matching reason per client):
 kable(info$behaviour, format.args = list(big.mark = ","))
 ```
 
-Cloud and hosting networks: clients kept because they held a live app
-session.
+Cloud and hosting networks: how many clients were kept (they are only
+removed if they fail another check).
 
 ```{r}
 #| echo: false
@@ -430,6 +554,45 @@ Traffic treated as people, by app:
 #| echo: false
 kable(info$human_apps, format.args = list(big.mark = ","))
 ```
+
+### Traffic sources
+
+How well app sessions were matched to the landing page visit before them:
+
+```{r}
+#| echo: false
+kable(info$source_linking)
+```
+
+<details><summary>Which website went into which category</summary>
+
+```{r}
+#| echo: false
+kable(info$source_sites, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### Local installs (Docker / scripts)
+
+Database downloads by tools such as `curl`, counted apart from the
+browser traffic (see the Data Wrangling tab). These show that someone set up
+iDEP on their own machine, not how they used it.
+
+```{r}
+#| echo: false
+kable(info$local_installs, format.args = list(big.mark = ","))
+kable(info$local_install_tools, format.args = list(big.mark = ","))
+```
+
+<details><summary>Files downloaded</summary>
+
+```{r}
+#| echo: false
+kable(info$local_install_files, format.args = list(big.mark = ","))
+```
+
+</details>
 
 ## Areas
 
@@ -485,6 +648,96 @@ kable(head(areas$network, 25), format.args = list(big.mark = ","))
 ```{r}
 #| echo: false
 kable(head(areas$city, 25), format.args = list(big.mark = ","))
+```
+
+### Where app sessions come from
+
+The website someone was on just before opening an app (its referrer).
+Browsers usually send only the site, so we see "Google" but not the search,
+and "a Moodle" but not the course. **Direct / unknown** is a bookmark, a
+typed address, a link in an email or PDF, or a browser that hides where it
+came from. **Reload of an open tab** is an app page that was already open
+and was used again hours later (or opened before the log started), so its
+original source isn't known.
+
+```{r}
+#| echo: false
+kable(sources$overall, format.args = list(big.mark = ","))
+```
+
+#### By app
+
+```{r}
+#| echo: false
+kable(sources$by_app, format.args = list(big.mark = ","))
+```
+
+#### By type of network
+
+```{r}
+#| echo: false
+kable(sources$by_network, format.args = list(big.mark = ","))
+```
+
+#### Top 12 countries
+
+```{r}
+#| echo: false
+kable(sources$by_country, format.args = list(big.mark = ","))
+```
+
+#### Top 25 outside websites
+
+```{r}
+#| echo: false
+kable(sources$top_sites, format.args = list(big.mark = ","))
+```
+
+#### AI assistants
+
+```{r}
+#| echo: false
+kable(sources$ai, format.args = list(big.mark = ","))
+```
+
+#### Course sites
+
+Course pages that link to the apps show where they are taught.
+
+```{r}
+#| echo: false
+kable(sources$course, format.args = list(big.mark = ","))
+```
+
+#### From our own site
+
+Real links from our own pages. Reloads are not in here: they are credited
+to the earlier source, or counted as **Reload of an open tab**.
+
+```{r}
+#| echo: false
+kable(sources$own_site, format.args = list(big.mark = ","))
+```
+
+#### Drop-off: landing page visits that opened an app
+
+Of all visits to an app's landing page from each source, how many led to an
+app session within 10 minutes. Several visits before one session (e.g.
+reloading the page) each count as a visit.
+
+```{r}
+#| echo: false
+kable(sources$dropoff, format.args = list(big.mark = ","))
+```
+
+### Local installs (Docker / scripts), by network
+
+Networks that downloaded iDEP's database with a tool. These are not app
+sessions on this server: the app then runs on their own machine.
+
+```{r}
+#| echo: false
+kable(areas$local_installs, format.args = list(big.mark = ","))
 ```
 
 :::

@@ -14,7 +14,9 @@
 # Writes nginx_clean_<log date>.rds to the same folder, a list of:
 #   requests:    every request with its labels; people = is.na(removed_by)
 #   connections: one row per shared connection (ip_id), with network_type
-#   sessions:    one row per live app session
+#   sessions:    one row per live app session, with where it came from (source)
+#   landing_visits: app landing page loads, their source and whether an app opened
+#   local_installs: database downloads by tools (Docker / local installs)
 #   info:        cleaning tables for the report
 #
 # The "# ---- name ----" lines mark the steps nginx_analysis.qmd shows.
@@ -193,12 +195,12 @@ cloud_re <- paste0(
   r'(|tencent|oracle|vultr|choopa|contabo|leaseweb|m247|datacamp|cloudflare|huawei cloud)',
   r'(|scaleway|hostinger|ionos|psychz|colocrossing|g-core|byteplus|bytedance)')
 
-old_browser_re <- r'(MSIE|Trident/|Windows NT 5\.|Windows NT 6\.0)'
-
-# Flags per user agent and per shared connection (computed on unique values)
+# Flags per user agent and per shared connection (computed on unique values).
+# Old browsers and cloud networks are NOT removed on their own: some people
+# run the apps from Docker images or cloud machines. cloud_re is still used to
+# report how much traffic comes from cloud networks.
 ua_flags <- unique(requests[, .(user_agent)])
-ua_flags[, `:=`(ua_bot = is.na(user_agent) | grepl(bot_ua_re, user_agent, perl = TRUE),
-                ua_old = grepl(old_browser_re, user_agent, perl = TRUE))]
+ua_flags[, ua_bot := is.na(user_agent) | grepl(bot_ua_re, user_agent, perl = TRUE)]
 conn_flags <- connections[, .(ip_id, is_private, is_sdsu,
                               is_cloud = grepl(cloud_re, asn_org, perl = TRUE))]
 
@@ -215,15 +217,13 @@ clients <- requests[, .(
 peak <- requests[, .N, by = .(client, minute = as.integer(as.numeric(time) %/% 60))
                  ][, .(peak_per_min = max(N)), by = client]
 clients[peak, on = "client", peak_per_min := i.peak_per_min]
-clients[ua_flags, on = "user_agent", `:=`(ua_bot = i.ua_bot, ua_old = i.ua_old)]
+clients[ua_flags, on = "user_agent", ua_bot := i.ua_bot]
 clients[conn_flags, on = "ip_id", `:=`(is_private = i.is_private, is_sdsu = i.is_sdsu, is_cloud = i.is_cloud)]
 
 clients[, behaviour := fcase(
   live,                   NA_character_,
-  ua_old,                 "Old browser (Internet Explorer, Windows XP/Vista)",
   robots,                 "Fetched robots.txt",
-  is_cloud,               "Cloud or hosting network",
-  !assets,                "Never loaded the page's own files",
+  !assets,               "Never loaded the page's own files",
   peak_per_min > 120,     "More than 120 requests in a minute",
   default = NA_character_)]
 
@@ -271,7 +271,8 @@ info$top_bots <- requests[removed_by == "1. Self-identified bots",
                           ][order(-Requests)][1:15]
 
 info$kept_cloud <- clients[is_cloud == TRUE, .(
-  `Cloud clients` = .N, `Kept (live app session)` = sum(is.na(layer)))]
+  `Cloud clients` = .N, Kept = sum(is.na(layer)),
+  `Kept with a live app session` = sum(is.na(layer) & live))]
 
 info$human_apps <- human[, .(`App sessions` = uniqueN(container, na.rm = TRUE),
                              `Shared connections` = uniqueN(ip_id),
@@ -310,11 +311,168 @@ sessions[connections, on = "ip_id", `:=`(
 conn_days <- sessions[, .(days = uniqueN(day)), by = ip_id]
 sessions[conn_days, on = "ip_id", returning := i.days >= 2]
 
+# ---- traffic-sources ----
+
+# Where each app session came from. Opening an app starts at its landing page
+# (/idep/, /go/, ...). The landing page's referrer is the site the person came
+# from (browsers usually send only the site, not the page). Each session is
+# matched to the last landing page load by the same client (shared connection
+# + browser) in the 10 minutes before it started.
+
+host_of <- function(u) tolower(sub(r'(^[a-z-]+://([^/:?#]*).*$)', r'(\1)', u, perl = TRUE))
+
+ai_re     <- paste0(r'(chatgpt\.com|openai\.com|gemini\.google|bard\.google|doubao\.com|perplexity\.ai)',
+                    r'(|(^|\.)meta\.ai|claude\.ai|elicit\.com|copilot\.microsoft|deepseek|kimi\.|moonshot)',
+                    r'(|poe\.com|phind|consensus\.app|yuanbao|tongyi|qianwen|sydchat)')
+course_re <- paste0(r'(moodle|canvas|blackboard|brightspace|d2l|instructure|view\.usg\.edu)',
+                    r'(|compute\.vu\.nl|classroom\.google|sakai|coursera|edx\.org|jupyter)')
+paper_re  <- paste0(r'(wiley|nature\.com|frontiersin|sciencedirect|elsevier|ncbi\.nlm|pubmed|biorxiv)',
+                    r'(|medrxiv|springer|oup\.com|cell\.com|plos|mdpi|biomedcentral|researchgate)',
+                    r'(|scholar\.google|semanticscholar|tandfonline|science\.org|pnas|europepmc|bio\.tools)')
+search_re <- paste0(r'((^|\.)google\.[a-z.]+$|googlequicksearchbox|bing\.com|baidu\.|yahoo\.|duckduckgo)',
+                    r'(|search\.brave|ecosia|qwant|naver|yandex|sogou|(^|\.)so\.com|seznam|startpage|daum\.net)')
+own_re    <- r'(^(www\.)?bioinformatics\.sdstate\.edu$|^bioinformatics-sdstate-edu\.translate\.goog$)'
+
+source_levels <- c("Search engine", "AI assistant", "Course site", "Paper / journal",
+                   "Other website", "Our own site", "Reload of an open tab", "Direct / unknown")
+
+# Landing page loads: the page of an app, opened outside a container
+landing <- human[kind == "Page" & is.na(container) & !is.na(app),
+                 .(ip_id, user_agent, time, lp_time = time, landing_app = app, path, referrer)]
+landing[, host := host_of(referrer)]
+# A site reached by a bare IP address gets no name (no IPs in the report)
+landing[grepl(r'(^\d{1,3}(\.\d{1,3}){3}$|^\[?[0-9a-f:]+\]?$)', host, perl = TRUE),
+        host := "(site with an IP address)"]
+# Links from ChatGPT carry ?utm_source=chatgpt.com even when the referrer is hidden
+landing[, utm := fifelse(grepl("utm_source=", path, fixed = TRUE),
+                         tolower(sub(r'(^.*utm_source=([^&#]+).*$)', r'(\1)', path)), NA_character_)]
+
+landing[, source := factor(fcase(
+  grepl(ai_re, utm, perl = TRUE),           "AI assistant",
+  is.na(host) | host == "",                 "Direct / unknown",
+  grepl(own_re, host, perl = TRUE),         "Our own site",
+  grepl(ai_re, host, perl = TRUE),          "AI assistant",
+  grepl(course_re, host, perl = TRUE),      "Course site",
+  grepl(paper_re, host, perl = TRUE),       "Paper / journal",
+  grepl(search_re, host, perl = TRUE),      "Search engine",
+  default =                                 "Other website"), levels = source_levels)]
+
+# Detail: the website, or for our own site, which page they came from
+ref_seg <- sub(r'(^[a-z-]+://[^/]+/?([^/?#]*).*$)', r'(\1)', landing$referrer, perl = TRUE)
+ref_app <- fcase(ref_seg %chin% "idep", "idep250", ref_seg %chin% "go", "go86",
+                 is_app(ref_seg), ref_seg, default = NA_character_)
+landing[, source_detail := fcase(
+  grepl(ai_re, utm, perl = TRUE),           sub("^www\\.", "", utm),
+  source == "Direct / unknown",             "(no referrer)",
+  grepl("translate\\.goog$", host),         "Google Translate of our site",
+  source == "Our own site" & fcoalesce(ref_app == landing_app, FALSE), "Same app page (reload / back)",
+  source == "Our own site" & ref_app %chin% "idep250",   "From iDEP 2.5.0",
+  source == "Our own site" & grepl(r'(^idep\d+$)', ref_app), "From an old iDEP",
+  source == "Our own site" & grepl(r'(^go\d+$)', ref_app),   "From ShinyGO",
+  source == "Our own site" & !is.na(ref_app),            "From another app",
+  source == "Our own site" & ref_seg %chin% c("", "index.html", "index.htm"), "Lab homepage",
+  source == "Our own site",                 paste0("Other page: /", ref_seg, "/"),
+  default =                                 sub("^www\\.", "", host))]
+rm(ref_seg, ref_app)
+
+# Reloads and "back" steps (referrer = the same app's page, or the inside of
+# an app) don't say where the person came from. Credit them to the same
+# client's last other landing page visit in the 2 hours before, if any.
+reload_details <- c("Same app page (reload / back)", "Other page: /app_proxy/")
+landing[, reload := source == "Our own site" & source_detail %chin% reload_details]
+orig <- landing[reload == FALSE, .(ip_id, user_agent, time, o_source = source, o_detail = source_detail)]
+setkey(orig, ip_id, user_agent, time)
+hit <- orig[landing[reload == TRUE], on = .(ip_id, user_agent, time), roll = 7200, .(o_source, o_detail)]
+landing[reload == TRUE, `:=`(o_source = hit$o_source, o_detail = hit$o_detail)]
+landing[!is.na(o_source), `:=`(source = o_source, source_detail = o_detail)]
+# The rest are tabs opened earlier (hours later, or before the log started):
+# their own category, since they aren't links from our site
+landing[reload == TRUE & is.na(o_source), source := "Reload of an open tab"]
+reload_credited <- landing[reload == TRUE, mean(!is.na(o_source))]
+landing[, c("o_source", "o_detail") := NULL]
+rm(orig, hit)
+
+# Each session's first request (same client as the landing page load)
+first_req <- human[container %chin% sessions$container,
+                   .(ip_id = ip_id[1], user_agent = user_agent[1], start = time[1]), by = container]
+
+# Last landing page load at most 10 minutes before the session started
+setkey(landing, ip_id, user_agent, time)
+src <- landing[first_req, on = .(ip_id, user_agent, time = start), roll = 600,
+               .(container, source, source_detail)]
+sessions[src, on = "container", `:=`(source = i.source, source_detail = i.source_detail)]
+sessions[is.na(source), `:=`(source = factor("Direct / unknown", levels = source_levels),
+                             source_detail = "(no landing page found)")]
+
+# Drop-off: did a landing page visit lead to an app session within 10 minutes?
+setkey(first_req, ip_id, user_agent, start)
+landing[, opened_app := !is.na(first_req[landing, on = .(ip_id, user_agent, start = time),
+                                         roll = -600, x.container])]
+landing_visits <- landing[, .(ip_id, time = lp_time, app = landing_app, source, source_detail, opened_app)]
+landing_visits[connections, on = "ip_id", `:=`(country = i.country, network_type = i.network_type)]
+
+info$source_linking <- data.table(
+  Check = c("App sessions matched to a landing page visit",
+            "Reloads / back steps credited to an earlier source",
+            "Landing page visits that led to an app session"),
+  Share = percent(c(mean(sessions$source_detail != "(no landing page found)"),
+                    reload_credited,
+                    mean(landing_visits$opened_app)), accuracy = 0.1))
+info$source_sites <- sessions[!source %chin% c("Our own site", "Reload of an open tab", "Direct / unknown"),
+                              .(`App sessions` = .N), by = .(Source = source, Site = source_detail)
+                              ][order(Source, -`App sessions`)]
+rm(landing, first_req, src)
+
+# ---- local-installs ----
+
+# People who run iDEP on their own machine (Docker image or local R install)
+# download its database with a tool (curl, wget, an R or Python script)
+# instead of a browser. The bot filter removes these tools (layer 1), so they
+# are counted here on their own. Only successful downloads of database files
+# under /data/ count. After the download the app runs on their machine, so
+# the log shows nothing of what they do with it.
+tool_ua_re <- r'((?i)^(curl|wget|libcurl|python-urllib|python-requests|r \(|httr|aria2|axel))'
+
+# (folder listings ending in "/" and SDSU's own traffic are left out)
+sdsu_ids <- connections[is_sdsu == TRUE, ip_id]
+local_installs <- requests[startsWith(path, "/data/") & status %in% c(200L, 206L) &
+                           grepl(tool_ua_re, user_agent, perl = TRUE) &
+                           !grepl("/([?#].*)?$", path) & !ip_id %chin% sdsu_ids,
+                           .(ip_id, time, path, status, bytes,
+                             tool = sub(r'([/ ].*$)', "", user_agent))]
+local_installs[, file := sub(r'(^.*/)', "", sub("[?#].*$", "", path))]
+local_installs[, db_version := fifelse(grepl(r'(^/data/data\d+/)', path),
+                                       sub(r'(^/data/(data\d+)/.*$)', r'(\1)', path), "other")]
+local_installs[, what := fcase(
+  grepl(r'(^data\d+\.tar\.gz$)', file),  "Full database",
+  grepl("^convertIDs", file),            "ID conversion database",
+  grepl("^orgInfo", file),               "Species list",
+  grepl(r'(__.*\.db\.gz$)', file),       gsub("_", " ", sub(r'(^.*__(.*)\.db\.gz$)', r'(\1)', file)),
+  default =                              "Other file")]
+local_installs[connections, on = "ip_id", `:=`(
+  country = i.country, city = i.city, asn_org = i.asn_org, network_type = i.network_type)]
+
+info$local_installs <- local_installs[, .(
+  Downloads             = .N,
+  `Shared connections`  = uniqueN(ip_id),
+  `Full database`       = uniqueN(ip_id[what == "Full database"]),
+  `Species files`       = sum(!what %chin% c("Full database", "ID conversion database",
+                                              "Species list", "Other file")),
+  Countries             = uniqueN(country),
+  GB                    = round(sum(bytes, na.rm = TRUE) / 1e9, 2))]
+info$local_install_tools <- local_installs[, .(Downloads = .N, `Shared connections` = uniqueN(ip_id)),
+                                           by = .(Tool = tool)][order(-Downloads)]
+info$local_install_files <- local_installs[, .(Downloads = .N, `Shared connections` = uniqueN(ip_id)),
+                                           by = .(`Database version` = db_version, File = what)
+                                           ][order(-`Shared connections`, -Downloads)]
+
 # ---- save-clean ----
 
-saveRDS(list(requests    = requests,
-             connections = connections,
-             sessions    = sessions,
+saveRDS(list(requests       = requests,
+             connections    = connections,
+             sessions       = sessions,
+             landing_visits = landing_visits,
+             local_installs = local_installs,
              info        = info,
              source      = list(anon_file   = basename(anon_path),
                                 source_log  = anon$info$source_log,
