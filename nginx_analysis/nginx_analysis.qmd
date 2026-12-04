@@ -4,21 +4,50 @@ author: "Thomas Shields"
 format:
   html:
     embed-resources: true
+    code-fold: true
+    code-summary: "Show code"
     grid:
       body-width: 1400px
 ---
+
+```{=html}
+<style>
+.tiles { display: flex; flex-wrap: wrap; gap: 12px; margin: 0.5rem 0 1.5rem; }
+.tile { flex: 1 1 160px; border: 1px solid rgba(11,11,11,0.10); border-radius: 8px;
+        padding: 12px 16px; background: #ffffff; }
+.tile-value { font-size: 1.9rem; font-weight: 600; color: #191919; line-height: 1.2; }
+.tile-label { font-size: 0.85rem; color: #666666; }
+.note { color: #666666; font-size: 0.9rem; }
+/* Charts fit their box: no scroll bars around plotly charts */
+.cell-output-display:has(.plotly) { overflow: visible; }
+.plotly.html-widget { overflow: hidden; }
+</style>
+<script>
+// Charts in a tab that was hidden while the page loaded get their size
+// when the tab is opened
+document.addEventListener("shown.bs.tab", function () {
+  window.dispatchEvent(new Event("resize"));
+});
+</script>
+```
 
 ```{r}
 #| label: setup
 #| include: false
 
 # One-time install if needed (run in the R console):
-# install.packages(c("data.table", "ggplot2", "scales", "knitr", "DBI", "RSQLite", "openssl"))
+# install.packages(c("data.table", "ggplot2", "scales", "knitr", "plotly", "reactable",
+#                    "htmltools", "DBI", "RSQLite", "openssl"))
 
 library(data.table)
 library(ggplot2)
 library(scales)
 library(knitr)
+library(plotly)
+library(reactable)
+library(htmltools)
+
+opts_chunk$set(warning = FALSE, message = FALSE)
 
 # This report only reads finished files. The cleaning itself runs in the
 # scripts (01 -> 02 -> 03, see README.md); the Data Wrangling tab shows their code.
@@ -43,9 +72,1025 @@ landing_visits <- clean$landing_visits    # landing page loads and their source
 app_actions <- clean$app_actions          # uploads and downloads inside app sessions
 local_installs <- clean$local_installs    # tool downloads of the database
 info        <- clean$info                # cleaning tables from 02_clean_nginx.R
+
+# The periods the logs cover, for the text (e.g. "Oct 15–25 and Nov 17–Dec 03, 2026")
+log_periods <- requests[, .(from = min(time), to = max(time)), keyby = log]
+periods <- paste(paste0(format(log_periods$from, "%b %d"), "–", format(log_periods$to, "%b %d")),
+                 collapse = " and ")
+periods <- paste0(periods, ", ", format(max(log_periods$to), "%Y"))
+n_days  <- uniqueN(as.Date(requests$time))
+```
+
+```{r}
+#| label: chart-helpers
+#| include: false
+
+# ---- Colours (dataviz reference palette) ----
+# Each app keeps its colour on every chart. The first three slots pass the
+# colour-blindness checks together.
+main_apps <- c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")
+app_cols  <- c("iDEP 2.5.0" = "#257de0", "iDEP (old version)" = "#f47230", "ShinyGO" = "#00b894")
+one_col   <- "#257de0"   # single-series charts
+gray_col  <- "#9c9c9c"   # context / de-emphasis
+
+theme_report <- function(grid = "x") {
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major.x = if (grid == "x") element_line(colour = "#e7e7e7") else element_blank(),
+          panel.grid.major.y = if (grid == "y") element_line(colour = "#e7e7e7") else element_blank(),
+          axis.text = element_text(colour = "#666666"),
+          axis.title = element_text(colour = "#666666"),
+          legend.position = "top", legend.title = element_blank())
+}
+
+# ggplot -> interactive plotly chart: hover shows the `text` aesthetic.
+# The widget box gets the height and the chart fills it (no scroll bars);
+# margins grow to fit the axis titles and the legend. Legend positions:
+#   "inside":  bottom right inside the plot (bar charts: the short bars at
+#              the bottom leave that corner empty)
+#   "outside": bottom right, just outside the plot (line charts, whose lines
+#              run through the corner)
+#   "top":     a row above the plot
+ptly <- function(p, height = 380, legend = "inside") {
+  leg <- switch(legend,
+    inside  = list(orientation = "v", x = 1, xanchor = "right", y = 0, yanchor = "bottom",
+                   bgcolor = "rgba(255,255,255,0.85)"),
+    outside = list(orientation = "v", x = 1.01, xanchor = "left", y = 0, yanchor = "bottom"),
+    top     = list(orientation = "h", x = 0, xanchor = "left", y = 1, yanchor = "bottom"))
+  leg$title <- list(text = "")
+  w <- ggplotly(p, tooltip = "text")
+  w$x$layout$height <- NULL
+  w$x$layout$width  <- NULL
+  w$height <- height
+  w$width  <- "100%"
+  w |>
+    config(displayModeBar = FALSE, responsive = TRUE) |>
+    layout(autosize = TRUE, legend = leg,
+           xaxis = list(automargin = TRUE), yaxis = list(automargin = TRUE),
+           margin = list(r = 20, t = 10),
+           hoverlabel = list(align = "left"))
+}
+
+# Ranked horizontal bars, largest on top. `d` has columns label, value, text
+# and optionally group (stacked, coloured by `cols`).
+hbar <- function(d, xlab = "App sessions", cols = app_cols, fill = one_col,
+                 pct_axis = FALSE, height = NULL, order_by_value = TRUE) {
+  d <- copy(d)
+  if (order_by_value) {
+    lv <- d[, .(tot = sum(value)), by = label][order(tot)]$label
+  } else {
+    lv <- rev(unique(d$label))   # keep the given order, first on top
+  }
+  d[, label := factor(label, levels = lv)]
+  p <- ggplot(d, aes(x = value, y = label, text = text))
+  p <- if ("group" %in% names(d)) {
+    p + geom_col(aes(fill = group), width = 0.7, position = position_stack(reverse = TRUE)) +
+      scale_fill_manual(values = cols)
+  } else {
+    p + geom_col(fill = fill, width = 0.7)
+  }
+  p <- p + scale_x_continuous(labels = if (pct_axis) percent else comma,
+                              expand = expansion(mult = c(0, 0.05))) +
+    labs(x = xlab, y = NULL) + theme_report("x")
+  ptly(p, height = height %||% max(220, 26 * length(lv) + 90))
+}
+
+# Shorten long labels for an axis (the full name stays in the hover)
+short_label <- function(x, n = 45) fifelse(nchar(x) > n, paste0(substr(x, 1, n - 1), "…"), x)
+
+# Searchable, sortable table. Percent text ("22.9%") becomes a number so it
+# sorts correctly; whole numbers get thousands separators.
+tbl <- function(d, page = 10, first_width = 260) {
+  d <- as.data.frame(d, check.names = FALSE)
+  cols <- list()
+  for (nm in names(d)) {
+    x <- d[[nm]]
+    if (is.character(x) && length(x) && all(is.na(x) | grepl(r'(^-?[0-9.]+%$)', x))) {
+      d[[nm]] <- as.numeric(sub("%", "", x)) / 100
+      cols[[nm]] <- colDef(format = colFormat(percent = TRUE, digits = 1), align = "right")
+    } else if (is.numeric(x)) {
+      cols[[nm]] <- colDef(format = colFormat(separators = TRUE), align = "right")
+    }
+  }
+  first <- names(d)[1]
+  cols[[first]] <- colDef(minWidth = first_width, format = cols[[first]]$format)
+  reactable(d, columns = cols, searchable = ncol(d) > 0 && nrow(d) > page,
+            sortable = TRUE, compact = TRUE, highlight = TRUE, wrap = TRUE,
+            defaultPageSize = page, showPageInfo = nrow(d) > page,
+            defaultColDef = colDef(minWidth = 78, headerStyle = list(fontWeight = 600, fontSize = "0.82rem",
+                                                                     overflowWrap = "normal")),
+            theme = reactableTheme(style = list(fontSize = "0.9rem")))
+}
+
+# A row of headline numbers: tiles("App sessions" = "28,225", ...)
+tiles <- function(...) {
+  x <- list(...)
+  div(class = "tiles", lapply(names(x), function(n)
+    div(class = "tile", div(class = "tile-value", x[[n]]), div(class = "tile-label", n))))
+}
+num <- function(x) format(x, big.mark = ",")
+```
+
+```{r}
+#| label: report-calc-note
+#| include: false
+# The report's own tables are built in the chunks below (shown, folded,
+# in the Data Wrangling tab), before any tab that uses them.
+```
+
+```{r}
+#| label: areas
+#| include: false
+
+area_summary <- function(by_cols, s = sessions) {
+  s[, .(
+    `Shared connections`    = uniqueN(ip_id),
+    `Returning connections` = uniqueN(ip_id[returning]),
+    `In several logs`       = uniqueN(ip_id[in_several_logs]),
+    `Days active`           = uniqueN(day),
+    `App sessions`          = .N,
+    `iDEP 2.5.0`            = sum(app_group == "iDEP 2.5.0"),
+    `Old iDEP`              = sum(app_group == "iDEP (old version)"),
+    ShinyGO                 = sum(app_group == "ShinyGO")),
+    by = by_cols][order(-`App sessions`)]
+}
+
+areas <- list(
+  network_type = area_summary("network_type"),
+  country      = area_summary("country"),
+  city         = area_summary(c("country", "region", "city")),
+  network      = area_summary(c("asn_org", "network_type", "country")),
+  university   = area_summary(c("asn_org", "country"),
+                              sessions[network_type == "University / research"])
+)
+
+# Local installs (database downloads by tools), by network
+areas$local_installs <- local_installs[, .(
+  Downloads       = .N,
+  `Full database` = any(what == "Full database"),
+  `Species files` = sum(!what %chin% c("Full database", "ID conversion database",
+                                       "Species list", "Other file")),
+  `Days`          = uniqueN(as.Date(time))),
+  by = .(Network = asn_org, `Network type` = network_type, Country = country)][order(-Downloads)]
+
+areas$overall <- sessions[, .(
+  `App sessions`          = .N,
+  `Shared connections`    = uniqueN(ip_id),
+  `Returning connections` = uniqueN(ip_id[returning]),
+  `Share returning`       = percent(uniqueN(ip_id[returning]) / uniqueN(ip_id), accuracy = 0.1),
+  `In several logs`       = uniqueN(ip_id[in_several_logs]),
+  `Share in several logs` = percent(uniqueN(ip_id[in_several_logs]) / uniqueN(ip_id), accuracy = 0.1),
+  Countries               = uniqueN(country))]
+```
+
+```{r}
+#| label: sources
+#| include: false
+
+pct <- function(x) percent(x, accuracy = 0.1)
+
+# Rows = groups (e.g. each app), columns = share of sessions from each source
+source_share <- function(by_col, s = sessions) {
+  s <- droplevels(s)  # only the groups in s (all sources stay as columns)
+  s[, source := factor(source, levels = levels(sessions$source))]
+  x <- s[, .N, by = c(by_col, "source")]
+  x[, share := N / sum(N), by = by_col]
+  w <- dcast(x, as.formula(paste0("`", by_col, "` ~ source")), value.var = "share",
+             fill = 0, drop = FALSE)
+  w <- s[, .(`App sessions` = .N), by = by_col][w, on = by_col]
+  cols <- setdiff(names(w), c(by_col, "App sessions"))
+  w[, (cols) := lapply(.SD, pct), .SDcols = cols]
+  w[order(-`App sessions`)]
+}
+
+sources <- list()
+sources$overall <- sessions[, .(`App sessions` = .N, `Shared connections` = uniqueN(ip_id)),
+                            keyby = .(Source = source)][, Share := pct(`App sessions` / sum(`App sessions`))]
+
+sources$by_app     <- source_share("app_group", sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")])
+sources$by_network <- source_share("network_type")
+top_countries      <- sessions[, .N, by = country][order(-N)][1:12, country]
+sources$by_country <- source_share("country", sessions[country %chin% top_countries])
+
+# Websites, one row each (outside sites only)
+site_table <- function(s) s[, .(
+  `App sessions`       = .N,
+  `Shared connections` = uniqueN(ip_id),
+  Countries            = uniqueN(country),
+  `iDEP 2.5.0`         = sum(app_group == "iDEP 2.5.0"),
+  `Old iDEP`           = sum(app_group == "iDEP (old version)"),
+  ShinyGO              = sum(app_group == "ShinyGO")),
+  by = .(Site = source_detail)][order(-`App sessions`)]
+
+outside <- sessions[!source %chin% c("Our own site", "Reload of an open tab", "Direct / unknown")]
+sources$top_sites <- site_table(outside)[1:25]
+sources$ai        <- site_table(outside[source == "AI assistant"])
+sources$course    <- outside[source == "Course site", .(
+  `App sessions` = .N, `Shared connections` = uniqueN(ip_id),
+  Apps = paste(sort(unique(app)), collapse = ", ")),
+  by = .(Site = source_detail, Country = country)][order(-`App sessions`)]
+sources$own_site  <- sessions[source == "Our own site", .(`App sessions` = .N),
+                              by = .(`Came from` = source_detail)][order(-`App sessions`)]
+
+# Drop-off: landing page visits that led to an app session
+sources$dropoff <- landing_visits[, .(
+  `Landing page visits`      = .N,
+  `Led to an app session`    = sum(opened_app),
+  `Share that opened an app` = pct(mean(opened_app))), keyby = .(Source = source)]
+```
+
+```{r}
+#| label: features-tables
+#| include: false
+
+feat <- list()
+idep    <- sessions[app_group == "iDEP 2.5.0"]
+n_idep  <- nrow(idep)
+n_go    <- sessions[app_group == "ShinyGO", .N]
+
+# iDEP 2.5.0, step by step
+feat$funnel <- data.table(
+  Step = c("Opened the app", "Uploaded a file", "Reached Pre-process", "Reached DEG",
+           "Used Pathway (seen through downloads)", "Downloaded anything"),
+  `App sessions` = c(n_idep, sum(idep$uploaded), sum(idep$reached_preprocess),
+                     sum(idep$reached_deg), sum(idep$reached_pathway), sum(idep$downloaded)))
+feat$funnel[, `Share of opened` := pct(`App sessions` / n_idep)]
+
+# Downloads per part of the app, split by type (sessions)
+part_types <- function(a, n) {
+  a <- a[action == "Download"]
+  w <- dcast(a[, .(n = uniqueN(container)), by = .(tab, type)], tab ~ type,
+             value.var = "n", fill = 0)
+  tot <- a[, .(`Sessions with a download` = uniqueN(container)), by = tab]
+  w <- tot[w, on = "tab"][, `Share of app sessions` := pct(`Sessions with a download` / n)]
+  setnames(w, "tab", "Part of the app")
+  setcolorder(w, c("Part of the app", "Sessions with a download", "Share of app sessions"))
+  w[order(-`Sessions with a download`)]
+}
+feat$idep_parts    <- part_types(app_actions[app_group == "iDEP 2.5.0"], n_idep)
+feat$shinygo_parts <- part_types(app_actions[app_group == "ShinyGO"], n_go)
+
+# Most used downloads
+top_downloads <- function(g, n) {
+  app_actions[app_group == g & action == "Download",
+              .(`App sessions` = uniqueN(container)),
+              by = .(Download = name, `Part of the app` = tab, Type = type)
+              ][order(-`App sessions`)][1:25][, `Share of app sessions` := pct(`App sessions` / n)]
+}
+feat$idep_top    <- top_downloads("iDEP 2.5.0", n_idep)
+feat$shinygo_top <- top_downloads("ShinyGO", n_go)
+
+# Plot formats: sessions that downloaded a plot as PNG / PDF / SVG
+plots <- app_actions[type == "Plot" & app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")]
+feat$plot_formats <- plots[, .(
+  `Sessions with a plot download` = uniqueN(container),
+  PNG = uniqueN(container[plot_format %chin% "PNG"]),
+  PDF = uniqueN(container[plot_format %chin% "PDF"]),
+  SVG = uniqueN(container[plot_format %chin% "SVG"]),
+  `PDF or SVG (share)` = pct(uniqueN(container[plot_format %chin% c("PDF", "SVG")]) /
+                               uniqueN(container))), keyby = .(App = app_group)]
+
+# Old iDEP vs 2.5.0: share of sessions that downloaded from each main tab
+main_tabs <- c("Pre-process", "Clustering", "PCA", "DEG", "Pathway")
+versions <- sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)")]
+versions[, Version := fifelse(app %chin% c("idep250", "idep20", "idep96"), app, "other old iDEP")]
+used <- unique(app_actions[action == "Download" & tab %chin% main_tabs &
+                           container %chin% versions$container, .(container, tab)])
+used[versions, on = "container", Version := i.Version]
+feat$versions <- versions[, .(`App sessions` = .N,
+                              `Uploaded a file` = pct(mean(uploaded)),
+                              `Downloaded anything` = pct(mean(downloaded))), by = Version]
+for (t in main_tabs) {
+  k <- used[tab == t, .(n = .N), by = Version]
+  feat$versions[k, on = "Version", (t) := n]
+  feat$versions[is.na(get(t)), (t) := 0L]
+  feat$versions[, (t) := pct(get(t) / `App sessions`)]
+}
+setorder(feat$versions, -`App sessions`)
+
+# By type of network
+feat$idep_network <- idep[, .(
+  `App sessions`        = .N,
+  `Uploaded a file`     = pct(mean(uploaded)),
+  `Reached Pre-process` = pct(mean(reached_preprocess)),
+  `Reached DEG`         = pct(mean(reached_deg)),
+  `Used Pathway`        = pct(mean(reached_pathway)),
+  `Downloaded anything` = pct(mean(downloaded))), by = .(`Network type` = network_type)][order(-`App sessions`)]
+feat$shinygo_network <- sessions[app_group == "ShinyGO", .(
+  `App sessions`        = .N,
+  `Downloaded anything` = pct(mean(downloaded)),
+  `Downloaded a plot`   = pct(mean(container %chin% app_actions[type == "Plot", container]))),
+  by = .(`Network type` = network_type)][order(-`App sessions`)]
+```
+
+```{r}
+#| label: universities
+#| include: false
+
+# Networks that carry many institutions (pattern on the network owner's name)
+nat <- "Shared: national research network"
+reg <- "Shared: regional network or university system"
+shared_nets <- rbindlist(lapply(list(
+  list(r'(^Jisc)',                                  "Jisc",      "UK research network: many universities", nat),
+  list(r'(^National Knowledge Network$)',           "National Knowledge Network", "India research network: many universities", nat),
+  list(r'(National Institute of Informa)',          "NII / SINET", "Japan research network: many universities", nat),
+  list(r'(^Renater$)',                              "Renater",   "France research network: many universities", nat),
+  list(r'(Deutschen Forschungsnetzes)',             "DFN",       "Germany research network: many universities", nat),
+  list(r'(^Consortium GARR$)',                      "GARR",      "Italy research network: many universities", nat),
+  list(r'(^SURF B\.V\.$)',                          "SURF",      "Netherlands research network: many universities", nat),
+  list(r'(^Fundacao para a Ciencia e a Tecnologia)', "FCT / RCTS", "Portugal research network: many universities", nat),
+  list(r'(^China Education and Research Network)',  "CERNET",    "China research network: many universities", nat),
+  list(r'(Red\.es$)',                               "RedIRIS / Red.es", "Spain research network: many universities", nat),
+  list(r'(^Australian Academic and Research Network$)', "AARNet", "Australia research network: many universities", nat),
+  list(r'(^SWITCH$)',                               "SWITCH",    "Switzerland research network: many universities", nat),
+  list(r'(TANet)',                                  "TANet",     "Taiwan research network: many universities", nat),
+  list(r'(Poznan Supercomput)',                     "PSNC / PIONIER", "Poland research network: many institutions", nat),
+  list(r'(^IUCC)',                                  "IUCC",      "Israel research network: many universities", nat),
+  list(r'(SUNET$)',                                 "SUNET",     "Sweden research network: many universities", nat),
+  list(r'(^National Academic Network and Information Center$)', "ULAKBIM", "Turkey research network: many universities", nat),
+  list(r'(^Red Universitaria Nacional$)',           "REUNA",     "Chile research network: many universities", nat),
+  list(r'(Educational Development$)',               "UniNet",    "Thailand research network: many universities", nat),
+  list(r'(^National Infrastructures for Research and Technology)', "GRNET", "Greece research network: many institutions", nat),
+  list(r'(^Red de Interconexion Universitaria$)',   "RIU",       "Argentina research network: many universities", nat),
+  list(r'(^Forskningsnettet)',                      "Forskningsnettet", "Denmark research network: many universities", nat),
+  list(r'(^Egyptian Universities Network)',         "EUN",       "Egypt research network: many universities", nat),
+  list(r'(^Croatian Academic and Research Network$)', "CARNet",  "Croatia research network: many institutions", nat),
+  list(r'(^Research and Education Network for Uganda$)', "RENU", "Uganda research network: many institutions", nat),
+  list(r'(^Vienna University Computer Center$)',    "Vienna University Computer Center", "runs Austria's research network: may be several institutions", nat),
+  list(r'(^Consorci de Serveis Universitaris de Catalunya$)', "CSUC", "Catalonia: several universities", reg),
+  list(r'(^NB-PEI Educational Computer Network$)',  "NB-PEI Educational Computer Network", "New Brunswick and PEI, Canada: several universities and colleges", reg),
+  list(r'(^Arizona Tri University Network$)',       "Arizona Tri University Network", "Arizona: three state universities", reg),
+  list(r'(University System of Georgia$)',          "University System of Georgia", "Georgia, US: many public colleges", reg),
+  list(r'(Board of Regents of the University of Nebraska$)', "University of Nebraska system", "several campuses", reg),
+  list(r'(^University of Texas$)',                  "University of Texas", "system name: could be any of its campuses", reg),
+  list(r'(^Academic Computer Centre CYFRONET)',     "CYFRONET",  "Krakow academic network: several universities", reg),
+  list(r'(^Qatar Foundation)',                      "Qatar Foundation", "Education City: several universities", reg),
+  list(r'(^Longwood Medical and Academic Area)',    "Longwood Medical and Academic Area", "Boston: several hospitals and schools", reg),
+  list(r'(Research Network Lukasiewicz)',           "Lukasiewicz Research Network", "Poland: many research institutes", reg),
+  list(r'(^Ministry of Agriculture, Forestry and Fisheries Research Network$)', "MAFF Research Network", "Japan: many agricultural research institutes", reg),
+  list(r'(^Junta de Andalucia$)',                   "Junta de Andalucia", "Andalusia regional government network: universities, hospitals and schools", reg)
+), as.data.table))
+setnames(shared_nets, c("pattern", "short", "note", "kind"))
+
+uni_s <- sessions[network_type == "University / research"]
+uni_s[, k := NA_integer_]
+for (i in seq_len(nrow(shared_nets))) {
+  uni_s[is.na(k) & grepl(shared_nets$pattern[i], asn_org, perl = TRUE), k := i]
+}
+kind_levels <- c("One institution", nat, reg)
+uni_s[, Kind := factor(fifelse(is.na(k), "One institution", shared_nets$kind[k]), levels = kind_levels)]
+uni_s[, short := fifelse(is.na(k), asn_org, shared_nets$short[k])]
+uni_s[, Network := fifelse(is.na(k), asn_org, paste0(short, " (", shared_nets$note[k], ")"))]
+
+top1 <- function(x) { x <- x[!is.na(x)]; if (length(x)) names(which.max(table(x))) else NA_character_ }
+idep_groups <- c("iDEP 2.5.0", "iDEP (old version)")
+
+# One row per network. "Returning" here means the connection opened this app
+# (iDEP or ShinyGO) on 2+ different days.
+uni_table <- function(s, idep_split = FALSE) {
+  s <- copy(s)
+  s[, ret := uniqueN(day) >= 2, by = ip_id]
+  s[, several := uniqueN(log) >= 2, by = ip_id]
+  out <- s[, .(
+    Kind                    = Kind[1],
+    Country                 = top1(country),
+    `App sessions`          = .N,
+    `iDEP 2.5.0`            = sum(app_group == "iDEP 2.5.0"),
+    `Old iDEP`              = sum(app_group == "iDEP (old version)"),
+    `Shared connections`    = uniqueN(ip_id),
+    `Returning connections` = uniqueN(ip_id[ret]),
+    `In several logs`       = uniqueN(ip_id[several]),
+    `Days active`           = uniqueN(day)), by = Network][order(-`App sessions`)]
+  if (!idep_split) out[, c("iDEP 2.5.0", "Old iDEP") := NULL]
+  out
+}
+
+uni <- list()
+uni$overview <- uni_s[, .(
+  Networks       = uniqueN(Network),
+  `App sessions` = .N,
+  iDEP           = sum(app_group %in% idep_groups),
+  ShinyGO        = sum(app_group == "ShinyGO")), keyby = .(Kind)]
+uni$overview[, `Share of university sessions` := pct(`App sessions` / sum(`App sessions`))]
+
+uni$idep    <- uni_table(uni_s[app_group %in% idep_groups], idep_split = TRUE)
+uni$shinygo <- uni_table(uni_s[app_group == "ShinyGO"])
+
+# Shared networks split by city (a hint at the institution, not a name)
+uni$by_city <- uni_s[Kind != "One institution", .(
+  `App sessions`       = .N,
+  iDEP                 = sum(app_group %in% idep_groups),
+  ShinyGO              = sum(app_group == "ShinyGO"),
+  `Shared connections` = uniqueN(ip_id),
+  `Days active`        = uniqueN(day)),
+  by = .(`Shared network` = short, Country = country, City = fcoalesce(city, "(unknown)"))
+  ][order(-`App sessions`)]
+```
+
+```{r}
+#| label: returning
+#| include: false
+
+log_levels <- levels(sessions$log)
+first_log  <- log_levels[1]
+second_log <- log_levels[2]
+# Short labels for the column names, e.g. "Oct 15–25" and "Nov 17–Dec 03"
+log_lab <- setNames(paste0(format(log_periods$from, "%b %d"), "–", format(log_periods$to, "%b %d")),
+                    as.character(log_periods$log))
+lab1 <- log_lab[[first_log]]
+lab2 <- log_lab[[second_log]]
+
+# Network name, with a note for networks that carry many institutions
+net_name <- function(asn_org) {
+  k <- rep(NA_integer_, length(asn_org))
+  for (i in seq_len(nrow(shared_nets))) {
+    k[is.na(k) & grepl(shared_nets$pattern[i], asn_org, perl = TRUE)] <- i
+  }
+  fifelse(is.na(k), asn_org, paste0(shared_nets$short[k], " (", shared_nets$note[k], ")"))
+}
+
+# One row per shared connection: in which log(s) it opened an app
+conn_ret <- sessions[, .(
+  first        = any(log == first_log),
+  second       = any(log == second_log),
+  sessions_1   = sum(log == first_log),
+  sessions_2   = sum(log == second_log)),
+  by = .(ip_id, asn_org, network_type, country)]
+conn_ret[, Network := net_name(asn_org)]
+
+ret <- list()
+
+# Came-back rate: university networks vs all networks
+ret_rate <- function(d) d[, .(
+  `Connections, first log` = sum(first),
+  `Came back in second log` = sum(first & second),
+  `Share came back` = pct(sum(first & second) / sum(first)),
+  `New in second log` = sum(!first & second))]
+ret$overview <- rbind(
+  cbind(Networks = "University / research", ret_rate(conn_ret[network_type == "University / research"])),
+  cbind(Networks = "All networks",          ret_rate(conn_ret)))
+
+# One row per network that opened apps in the first log
+ret_table <- function(d) {
+  out <- d[, .(
+    `Network type`           = network_type[1],
+    Country                  = top1(country),
+    `Connections, first log` = sum(first),
+    `Came back`              = sum(first & second),
+    `Share came back`        = sum(first & second) / sum(first),
+    `New in second log`      = sum(!first & second),
+    `App sessions, first log`  = sum(sessions_1),
+    `App sessions, second log` = sum(sessions_2)), by = Network
+    ][`Connections, first log` > 0][order(-`Came back`, -`App sessions, second log`)]
+  out[, `Share came back` := pct(`Share came back`)]
+  setnames(out, gsub("first log", lab1, gsub("second log", lab2, names(out))))
+  out
+}
+ret$universities <- ret_table(conn_ret[network_type == "University / research"])[, `Network type` := NULL]
+ret$networks     <- ret_table(conn_ret)
+```
+
+```{r}
+#| label: telemetry-check
+#| include: false
+
+# Full days both sources cover (nginx misses the first 80 minutes of Oct 15)
+check_days <- seq(as.Date("2026-10-15"), as.Date("2026-10-24"), by = "day")
+
+nginx_all <- requests[app_group == "iDEP 2.5.0" & !is.na(container),
+                      .(day = as.Date(min(time))), by = container][, .N, by = day]
+nginx_clean <- sessions[app_group == "iDEP 2.5.0", .N, by = day]
+tele_daily  <- tele[, .N, by = day]
+
+compare <- rbindlist(list(
+  nginx_clean[, .(day, sessions = N, source = "nginx, after bot removal")],
+  tele_daily[,  .(day, sessions = N, source = "Telemetry")],
+  nginx_all[,   .(day, sessions = N, source = "nginx, before bot removal")]))[day %in% check_days]
+compare[, source := factor(source, levels = c("nginx, after bot removal", "Telemetry",
+                                              "nginx, before bot removal"))]
+
+# Live connections (websocket opens) after bot removal. One app session can
+# have several: a page reload or Reset opens a new one, and so does an
+# automatic reconnect after a network blip.
+nginx_ws <- human[app_group == "iDEP 2.5.0" & status == 101, .N, by = .(day = as.Date(time))]
+
+info$compare_table <- dcast(compare, day ~ source, value.var = "sessions")
+info$compare_table[nginx_ws, on = "day", `nginx live connections, after bot removal` := i.N]
+setnames(info$compare_table, "day", "Day")
+
+tel <- info$compare_table$Telemetry
+info$compare_stats <- rbindlist(lapply(
+  c("nginx, after bot removal", "nginx, before bot removal",
+    "nginx live connections, after bot removal"),
+  function(col) data.table(
+    `nginx measure` = col,
+    `Correlation with telemetry (daily)` = round(cor(info$compare_table[[col]], tel), 2),
+    `Total, Oct 15–24` = sum(info$compare_table[[col]]),
+    `Per telemetry session` = round(sum(info$compare_table[[col]]) / sum(tel), 2))))
+
+info$compare_plot <- ggplot(compare, aes(day, sessions, colour = source, group = source,
+                                         text = paste0(format(day, "%a %b %d"), "<br>", source, ": ", comma(sessions)))) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2.2) +
+  scale_colour_manual(values = c("#257de0", "#f47230", "#00b894")) +
+  scale_x_date(date_breaks = "1 day", date_labels = "%a\n%b %d") +
+  scale_y_continuous(limits = c(0, NA), labels = comma) +
+  labs(x = NULL, y = "iDEP 2.5.0 sessions per day", colour = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_blank())
+```
+
+```{r}
+#| label: charts
+#| include: false
+
+# ---- Data for the charts and headline numbers (aggregates only) ----
+ch <- list()
+main_s <- sessions[app_group %in% main_apps]
+
+# Headline numbers
+n_sess   <- nrow(sessions)
+n_conn   <- uniqueN(sessions$ip_id)
+n_ctry   <- uniqueN(sessions$country)
+share_ret <- uniqueN(sessions[returning == TRUE, ip_id]) / n_conn
+uni_back <- conn_ret[network_type == "University / research", sum(first & second) / sum(first)]
+all_back <- conn_ret[, sum(first & second) / sum(first)]
+app_share <- main_s[, .N, by = app_group][, share := N / n_sess]
+setkey(app_share, app_group)
+uni_share <- sessions[, mean(network_type == "University / research")]
+src_share <- sessions[, .N, by = source][, share := N / n_sess]
+setkey(src_share, source)
+top_idep_ctry <- sessions[app_group == "iDEP 2.5.0", .N, by = country][order(-N)][1]
+top_ctry <- areas$country[1:3, country]
+
+# App sessions per day by app; lines break between the logs
+ch$daily <- main_s[, .N, by = .(day, app_group, log)]
+ch$daily[, text := paste0(format(day, "%a %b %d"), "<br>", app_group, ": ", num(N), " app sessions")]
+
+# Countries, stacked by app
+by_ctry <- function(n) {
+  top <- areas$country[1:n, country]
+  d <- main_s[country %chin% top, .(value = .N), by = .(label = country, group = app_group)]
+  d[, text := paste0(label, ", ", group, ": ", num(value), " app sessions")]
+  d[, group := factor(group, levels = main_apps)]
+  d
+}
+
+# Traffic sources: the eight categories folded to five for the by-app chart
+src5 <- function(x) factor(fcase(
+  x == "Search engine", "Search engine",
+  x == "AI assistant",  "AI assistant",
+  x %chin% c("Course site", "Paper / journal", "Other website", "Our own site"), "Other website",
+  x == "Reload of an open tab", "Reload of an open tab",
+  default = "Direct / unknown"),
+  levels = c("Search engine", "AI assistant", "Other website", "Reload of an open tab", "Direct / unknown"))
+src_cols <- c("Search engine" = "#257de0", "AI assistant" = "#f47230", "Other website" = "#00b894",
+              "Reload of an open tab" = "#f2a600", "Direct / unknown" = "#9c9c9c")
+ch$src_app <- main_s[, .N, by = .(label = app_group, group = src5(source))]
+ch$src_app[, value := N / sum(N), by = label]
+ch$src_app[, text := paste0(label, "<br>", group, ": ", percent(value, 0.1), " (", num(N), " app sessions)")]
+
+ch$sources <- sources$overall[, .(label = as.character(Source), value = `App sessions`,
+                                  text = paste0(Source, ": ", num(`App sessions`), " app sessions (", Share, ")"))]
+ch$dropoff <- landing_visits[, .(value = mean(opened_app), visits = .N), by = .(label = source)]
+ch$dropoff <- ch$dropoff[visits >= 20][, label := as.character(label)]
+ch$dropoff[, text := paste0(label, ": ", percent(value, 0.1), " of ", num(visits), " landing page visits opened an app")]
+
+ch$network_type <- main_s[, .(value = .N), by = .(label = network_type, group = app_group)]
+ch$network_type[, text := paste0(label, ", ", group, ": ", num(value), " app sessions")]
+ch$network_type[, group := factor(group, levels = main_apps)]
+
+# Every outside website (for the searchable table)
+site_cat <- outside[, .(Category = as.character(source[1])), by = .(Site = source_detail)]
+ch$sites <- site_cat[site_table(outside), on = "Site"]
+
+# Universities: top networks per app, coloured by kind
+kind_cols <- setNames(c("#257de0", "#f47230", "#00b894"), kind_levels)
+uni_top <- function(s, n = 15) {
+  d <- s[, .(value = .N, Kind = Kind[1], Network = Network[1]), by = short][order(-value)][1:min(n, .N)]
+  d[, .(label = short_label(short, 40), value, group = Kind,
+        text = paste0(Network, "<br>", num(value), " app sessions"))]
+}
+# Shorter Kind labels for the tables, so they don't wrap over several lines
+short_kind <- function(d) copy(d)[, Kind := c("One institution", "National network",
+                                              "Regional network")[as.integer(Kind)]]
+ch$uni_idep <- uni_top(uni_s[app_group %in% idep_groups])
+ch$uni_go   <- uni_top(uni_s[app_group == "ShinyGO"])
+
+# Returning: university networks with the most connections back
+short_net <- function(asn_org) {
+  k <- rep(NA_integer_, length(asn_org))
+  for (i in seq_len(nrow(shared_nets))) k[is.na(k) & grepl(shared_nets$pattern[i], asn_org, perl = TRUE)] <- i
+  fifelse(is.na(k), asn_org, shared_nets$short[k])
+}
+ch$ret_uni <- conn_ret[network_type == "University / research" & first == TRUE,
+                       .(value = sum(second), first = .N, Network = Network[1]), by = .(short = short_net(asn_org))
+                       ][order(-value, -first)][1:15]
+ch$ret_uni[, `:=`(label = short_label(short, 40),
+                  text = paste0(Network, "<br>", value, " of ", first, " connections came back (",
+                                percent(value / first, 1), ")"))]
+
+# Features
+ch$funnel <- feat$funnel[, .(label = Step, value = `App sessions`,
+                             text = paste0(Step, ": ", num(`App sessions`), " app sessions (", `Share of opened`, ")"))]
+parts_chart <- function(d) d[, .(label = `Part of the app`, value = `Sessions with a download`,
+                                 text = paste0(`Part of the app`, ": ", num(`Sessions with a download`),
+                                               " app sessions downloaded (", `Share of app sessions`, ")"))]
+ch$idep_parts <- parts_chart(feat$idep_parts)
+ch$go_parts   <- parts_chart(feat$shinygo_parts)
+
+# Bot removal: what's left after each layer
+ch$waterfall <- info$waterfall[, .(label = Step, value = Requests,
+  text = paste0(Step, "<br>", num(Requests), " requests left",
+                fifelse(is.na(`Requests removed`), "", paste0(" (", num(`Requests removed`), " removed)")),
+                "<br>", num(`App sessions`), " app sessions left"))]
+
+ch$per_day <- info$per_day[, .(Day, Requests)]
 ```
 
 ::: {.panel-tabset}
+
+## Summary
+
+App use on the server from the nginx logs, after removing bots, for
+`r periods`. The unit is the **app session** (someone opened an app once).
+A **shared connection** is one hashed address: one person, a household, a
+lab or a whole university, so connection counts are places, not people.
+
+```{r}
+#| echo: false
+tiles(`App sessions` = num(n_sess),
+      `Shared connections` = num(n_conn),
+      Countries = n_ctry,
+      `Connections returning on another day` = percent(share_ret, 0.1),
+      `University networks back in the second log` = percent(uni_back, 0.1))
+```
+
+**Key findings**
+
+- **ShinyGO is most of the traffic:** `r percent(app_share["ShinyGO", share], 1)` of app
+  sessions; iDEP 2.5.0 `r percent(app_share["iDEP 2.5.0", share], 1)` and old iDEP
+  versions `r percent(app_share["iDEP (old version)", share], 1)`.
+- **Most sessions:** `r paste(top_ctry, collapse = ", ")`. The most iDEP 2.5.0
+  sessions come from `r top_idep_ctry$country` (`r num(top_idep_ctry$N)`).
+- **Universities and research networks** carry `r percent(uni_share, 1)` of app
+  sessions, and come back more: `r percent(uni_back, 0.1)` of their connections
+  opened an app again in the second log, against `r percent(all_back, 0.1)` for all
+  networks.
+- **People find the apps through search:** search engines
+  `r percent(src_share["Search engine", share], 1)` of app sessions, AI assistants
+  `r percent(src_share["AI assistant", share], 0.1)`.
+- **iDEP 2.5.0:** `r feat$funnel$"Share of opened"[2]` of sessions upload a file
+  and `r feat$funnel$"Share of opened"[4]` reach the DEG tab.
+
+### App sessions per day
+
+The gap between the lines is the time between the two logs (no data).
+
+```{r}
+#| echo: false
+p <- ggplot(ch$daily, aes(day, N, colour = app_group, group = interaction(app_group, log), text = text)) +
+  geom_line(linewidth = 0.7) + geom_point(size = 1.6) +
+  scale_colour_manual(values = app_cols) +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
+  scale_y_continuous(limits = c(0, NA), labels = comma) +
+  labs(x = NULL, y = "App sessions per day") + theme_report("y")
+ptly(p, 360, legend = "outside")
+```
+
+### Top 10 countries
+
+```{r}
+#| echo: false
+hbar(by_ctry(10))
+```
+
+### Where app sessions come from
+
+The website someone was on just before opening the app. **Direct /
+unknown** is a bookmark, a typed address, a link in an email or PDF, or a
+browser that hides it. **Reload of an open tab** is an app page left open
+and used again hours later.
+
+```{r}
+#| echo: false
+hbar(ch$sources)
+```
+
+## Areas
+
+Where app sessions come from, `r periods`. A campus behind one address
+counts as one shared connection, so **app sessions** are the better measure
+of how much an area uses the apps. **Returning** = opened apps on 2+ days;
+**in several logs** = opened apps in both logs, weeks apart.
+
+```{r}
+#| echo: false
+kable(areas$overall, format.args = list(big.mark = ","))
+```
+
+### By type of network
+
+```{r}
+#| echo: false
+hbar(ch$network_type, height = 220)
+```
+
+### Countries
+
+Top 20 by app sessions. Country codes as in the location database (IN =
+India, JP = Japan, GB = United Kingdom, ...).
+
+```{r}
+#| echo: false
+hbar(by_ctry(20))
+```
+
+Every country, city and network (search or sort any column):
+
+::: {.panel-tabset}
+
+#### Countries
+
+```{r}
+#| echo: false
+tbl(areas$country, first_width = 90)
+```
+
+#### Cities
+
+```{r}
+#| echo: false
+tbl(areas$city, first_width = 90)
+```
+
+#### Networks
+
+```{r}
+#| echo: false
+tbl(areas$network)
+```
+
+:::
+
+### Traffic sources by app
+
+Share of each app's sessions by where they came from. Course sites, papers
+and our own pages are folded into **Other website** here; the table below
+has every site.
+
+```{r}
+#| echo: false
+p <- ggplot(ch$src_app, aes(value, factor(label, levels = rev(main_apps)), fill = group, text = text)) +
+  geom_col(width = 0.6, position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = src_cols) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Share of app sessions", y = NULL) + theme_report("x")
+ptly(p, 250, legend = "top")
+```
+
+### Drop-off: landing page visits that opened an app
+
+Of all visits to an app's landing page from each source, the share that led
+to an app session within 10 minutes.
+
+```{r}
+#| echo: false
+hbar(ch$dropoff, xlab = "Share of landing page visits that opened an app", pct_axis = TRUE)
+```
+
+### Websites that send people to the apps
+
+Every outside website, with its category. Browsers usually send only the
+site, so we see "Google" but not the search, and "a Moodle" but not the
+course.
+
+```{r}
+#| echo: false
+tbl(ch$sites, first_width = 200)
+```
+
+### Local installs (Docker / scripts), by network
+
+Networks that downloaded iDEP's database with a tool such as `curl`. These
+are not app sessions on this server: the app then runs on their own
+machine.
+
+```{r}
+#| echo: false
+tbl(areas$local_installs)
+```
+
+## Universities
+
+Which universities and research institutes use iDEP and ShinyGO,
+`r periods`. Some networks carry **many institutions at once**: a country's
+research network (Jisc in the UK, NKN in India, NII / SINET in Japan) or a
+regional network. Their name doesn't say which university is behind them.
+The lists are a **floor**: universities that buy internet from a regular
+provider, and people working from home or over a VPN, show up as internet
+providers.
+
+```{r}
+#| echo: false
+ov <- uni$overview
+tiles(`University / research networks` = num(sum(ov$Networks)),
+      `App sessions` = num(sum(ov$`App sessions`)),
+      `iDEP sessions` = num(sum(ov$iDEP)),
+      `ShinyGO sessions` = num(sum(ov$ShinyGO)),
+      `Sessions from shared networks` = percent(sum(ov[Kind != "One institution", `App sessions`]) /
+                                                 sum(ov$`App sessions`), 1))
+```
+
+### Top 15 networks: iDEP (2.5.0 and old versions)
+
+Hover for the full name. Colour shows whether a network is one institution
+or carries many.
+
+```{r}
+#| echo: false
+hbar(ch$uni_idep, cols = kind_cols)
+```
+
+### Top 15 networks: ShinyGO
+
+```{r}
+#| echo: false
+hbar(ch$uni_go, cols = kind_cols)
+```
+
+### Every university and research network
+
+**Returning** = the connection opened that app on 2+ days; **in several
+logs** = in both logs. **Shared networks by city** splits the shared
+networks by city: a hint at the institution, not a name.
+
+::: {.panel-tabset}
+
+#### iDEP
+
+```{r}
+#| echo: false
+tbl(short_kind(uni$idep), first_width = 220)
+```
+
+#### ShinyGO
+
+```{r}
+#| echo: false
+tbl(short_kind(uni$shinygo), first_width = 220)
+```
+
+#### Shared networks by city
+
+```{r}
+#| echo: false
+tbl(uni$by_city, first_width = 160)
+```
+
+:::
+
+## Returning
+
+Which universities and networks came back from the first log (`r lab1`) to
+the second (`r lab2`). A shared connection **came back** if it opened an app
+in both logs; the share is out of every connection that opened an app in
+the first log.
+
+The counts are a **floor**: home and mobile connections often get a new
+address within weeks (university networks keep theirs, so their numbers are
+the most reliable), a campus behind one address counts once, and there are
+about three weeks between the logs with no data.
+
+```{r}
+#| echo: false
+tiles(`University networks: came back` = percent(uni_back, 0.1),
+      `All networks: came back` = percent(all_back, 0.1),
+      `Connections in both logs` = num(conn_ret[, sum(first & second)]))
+```
+
+### University and research networks with the most connections back
+
+Hover for how many of their first-log connections came back.
+
+```{r}
+#| echo: false
+hbar(ch$ret_uni, xlab = "Connections that came back")
+```
+
+### Every network
+
+::: {.panel-tabset}
+
+#### Universities and research networks
+
+```{r}
+#| echo: false
+tbl(ret$universities, first_width = 300)
+```
+
+#### All networks
+
+A large internet provider has many customers, so its came-back count says
+little about any one place.
+
+```{r}
+#| echo: false
+tbl(ret$networks, first_width = 300)
+```
+
+:::
+
+## Features
+
+What people do inside the apps, `r periods`, counted in **app sessions**.
+The signals are downloads (each named after the part of the app it came
+from), uploads, and for iDEP 2.x the gene tables of Pre-process and DEG.
+People who only look at a result don't download it, so these are
+**floors**. iDEP 2.5.0's own telemetry has much more detail.
+
+### iDEP 2.5.0, step by step
+
+**Reached** Pre-process and DEG counts sessions whose gene table loaded
+(looking is enough). Pathway only shows up through its downloads.
+
+```{r}
+#| echo: false
+hbar(ch$funnel, order_by_value = FALSE, height = 260)
+```
+
+### Downloads by part of the app
+
+::: {.panel-tabset}
+
+#### iDEP 2.5.0
+
+```{r}
+#| echo: false
+hbar(ch$idep_parts, xlab = "App sessions with a download", fill = app_cols[["iDEP 2.5.0"]])
+```
+
+#### ShinyGO
+
+ShinyGO has no uploads (gene lists are pasted in), so downloads are the
+only signal.
+
+```{r}
+#| echo: false
+hbar(ch$go_parts, xlab = "App sessions with a download", fill = app_cols[["ShinyGO"]])
+```
+
+:::
+
+### Plot formats
+
+PDF and SVG are vector formats, the kind journals ask for, so they hint at
+figures made for papers.
+
+```{r}
+#| echo: false
+kable(feat$plot_formats, format.args = list(big.mark = ","))
+```
+
+### Old iDEP vs iDEP 2.5.0
+
+Share of each version's sessions that uploaded a file, downloaded anything,
+and downloaded from each main tab.
+
+```{r}
+#| echo: false
+kable(feat$versions, format.args = list(big.mark = ","))
+```
+
+### By type of network
+
+```{r}
+#| echo: false
+kable(feat$idep_network, format.args = list(big.mark = ","), caption = "iDEP 2.5.0")
+kable(feat$shinygo_network, format.args = list(big.mark = ","), caption = "ShinyGO")
+```
+
+### Most used downloads
+
+::: {.panel-tabset}
+
+#### iDEP 2.5.0
+
+```{r}
+#| echo: false
+tbl(feat$idep_top, first_width = 220)
+```
+
+#### ShinyGO
+
+```{r}
+#| echo: false
+tbl(feat$shinygo_top, first_width = 220)
+```
+
+:::
+
 
 ## Data Wrangling
 
@@ -278,46 +1323,10 @@ of **places and networks, not people**: a university behind one address
 counts as one shared connection.
 
 ```{r}
-#| label: areas
+#| label: areas-code
+#| ref.label: areas
+#| eval: false
 #| echo: true
-#| output: false
-
-area_summary <- function(by_cols, s = sessions) {
-  s[, .(
-    `Shared connections`    = uniqueN(ip_id),
-    `Returning connections` = uniqueN(ip_id[returning]),
-    `Days active`           = uniqueN(day),
-    `App sessions`          = .N,
-    `iDEP 2.5.0`            = sum(app_group == "iDEP 2.5.0"),
-    `Old iDEP`              = sum(app_group == "iDEP (old version)"),
-    ShinyGO                 = sum(app_group == "ShinyGO")),
-    by = by_cols][order(-`App sessions`)]
-}
-
-areas <- list(
-  network_type = area_summary("network_type"),
-  country      = area_summary("country"),
-  city         = area_summary(c("country", "region", "city")),
-  network      = area_summary(c("asn_org", "network_type", "country")),
-  university   = area_summary(c("asn_org", "country"),
-                              sessions[network_type == "University / research"])
-)
-
-# Local installs (database downloads by tools), by network
-areas$local_installs <- local_installs[, .(
-  Downloads       = .N,
-  `Full database` = any(what == "Full database"),
-  `Species files` = sum(!what %chin% c("Full database", "ID conversion database",
-                                       "Species list", "Other file")),
-  `Days`          = uniqueN(as.Date(time))),
-  by = .(Network = asn_org, `Network type` = network_type, Country = country)][order(-Downloads)]
-
-areas$overall <- sessions[, .(
-  `App sessions`          = .N,
-  `Shared connections`    = uniqueN(ip_id),
-  `Returning connections` = uniqueN(ip_id[returning]),
-  `Share returning`       = percent(uniqueN(ip_id[returning]) / uniqueN(ip_id), accuracy = 0.1),
-  Countries               = uniqueN(country))]
 ```
 
 ### Count by traffic source
@@ -326,60 +1335,10 @@ Where app sessions came from, overall and split by app, network type and
 country. Shares are of each row's app sessions.
 
 ```{r}
-#| label: sources
+#| label: sources-code
+#| ref.label: sources
+#| eval: false
 #| echo: true
-#| output: false
-
-pct <- function(x) percent(x, accuracy = 0.1)
-
-# Rows = groups (e.g. each app), columns = share of sessions from each source
-source_share <- function(by_col, s = sessions) {
-  s <- droplevels(s)  # only the groups in s (all sources stay as columns)
-  s[, source := factor(source, levels = levels(sessions$source))]
-  x <- s[, .N, by = c(by_col, "source")]
-  x[, share := N / sum(N), by = by_col]
-  w <- dcast(x, as.formula(paste0("`", by_col, "` ~ source")), value.var = "share",
-             fill = 0, drop = FALSE)
-  w <- s[, .(`App sessions` = .N), by = by_col][w, on = by_col]
-  cols <- setdiff(names(w), c(by_col, "App sessions"))
-  w[, (cols) := lapply(.SD, pct), .SDcols = cols]
-  w[order(-`App sessions`)]
-}
-
-sources <- list()
-sources$overall <- sessions[, .(`App sessions` = .N, `Shared connections` = uniqueN(ip_id)),
-                            keyby = .(Source = source)][, Share := pct(`App sessions` / sum(`App sessions`))]
-
-sources$by_app     <- source_share("app_group", sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")])
-sources$by_network <- source_share("network_type")
-top_countries      <- sessions[, .N, by = country][order(-N)][1:12, country]
-sources$by_country <- source_share("country", sessions[country %chin% top_countries])
-
-# Websites, one row each (outside sites only)
-site_table <- function(s) s[, .(
-  `App sessions`       = .N,
-  `Shared connections` = uniqueN(ip_id),
-  Countries            = uniqueN(country),
-  `iDEP 2.5.0`         = sum(app_group == "iDEP 2.5.0"),
-  `Old iDEP`           = sum(app_group == "iDEP (old version)"),
-  ShinyGO              = sum(app_group == "ShinyGO")),
-  by = .(Site = source_detail)][order(-`App sessions`)]
-
-outside <- sessions[!source %chin% c("Our own site", "Reload of an open tab", "Direct / unknown")]
-sources$top_sites <- site_table(outside)[1:25]
-sources$ai        <- site_table(outside[source == "AI assistant"])
-sources$course    <- outside[source == "Course site", .(
-  `App sessions` = .N, `Shared connections` = uniqueN(ip_id),
-  Apps = paste(sort(unique(app)), collapse = ", ")),
-  by = .(Site = source_detail, Country = country)][order(-`App sessions`)]
-sources$own_site  <- sessions[source == "Our own site", .(`App sessions` = .N),
-                              by = .(`Came from` = source_detail)][order(-`App sessions`)]
-
-# Drop-off: landing page visits that led to an app session
-sources$dropoff <- landing_visits[, .(
-  `Landing page visits`      = .N,
-  `Led to an app session`    = sum(opened_app),
-  `Share that opened an app` = pct(mean(opened_app))), keyby = .(Source = source)]
 ```
 
 ### Count features
@@ -388,93 +1347,48 @@ Tables for the **Features** tab. Everything is counted in **app sessions**:
 someone who clicks the same download five times counts once.
 
 ```{r}
-#| label: features-tables
+#| label: features-tables-code
+#| ref.label: features-tables
+#| eval: false
 #| echo: true
-#| output: false
+```
 
-feat <- list()
-idep    <- sessions[app_group == "iDEP 2.5.0"]
-n_idep  <- nrow(idep)
-n_go    <- sessions[app_group == "ShinyGO", .N]
+### Count universities
 
-# iDEP 2.5.0, step by step
-feat$funnel <- data.table(
-  Step = c("Opened the app", "Uploaded a file", "Reached Pre-process", "Reached DEG",
-           "Used Pathway (seen through downloads)", "Downloaded anything"),
-  `App sessions` = c(n_idep, sum(idep$uploaded), sum(idep$reached_preprocess),
-                     sum(idep$reached_deg), sum(idep$reached_pathway), sum(idep$downloaded)))
-feat$funnel[, `Share of opened` := pct(`App sessions` / n_idep)]
+Tables for the **Universities** tab: every University / research network,
+with one list for iDEP and one for ShinyGO. Some networks carry many
+institutions at once, like a country's national research network (the UK's
+Jisc) or a state university system. Their name doesn't say which university
+is behind it, so a short list below gives them a tag, and they are also
+split by city. A city is only a hint: one city can have several
+universities, hospitals and institutes.
 
-# Downloads per part of the app, split by type (sessions)
-part_types <- function(a, n) {
-  a <- a[action == "Download"]
-  w <- dcast(a[, .(n = uniqueN(container)), by = .(tab, type)], tab ~ type,
-             value.var = "n", fill = 0)
-  tot <- a[, .(`Sessions with a download` = uniqueN(container)), by = tab]
-  w <- tot[w, on = "tab"][, `Share of app sessions` := pct(`Sessions with a download` / n)]
-  setnames(w, "tab", "Part of the app")
-  setcolorder(w, c("Part of the app", "Sessions with a download", "Share of app sessions"))
-  w[order(-`Sessions with a download`)]
-}
-feat$idep_parts    <- part_types(app_actions[app_group == "iDEP 2.5.0"], n_idep)
-feat$shinygo_parts <- part_types(app_actions[app_group == "ShinyGO"], n_go)
+```{r}
+#| label: universities-code
+#| ref.label: universities
+#| eval: false
+#| echo: true
+```
 
-# Most used downloads
-top_downloads <- function(g, n) {
-  app_actions[app_group == g & action == "Download",
-              .(`App sessions` = uniqueN(container)),
-              by = .(Download = name, `Part of the app` = tab, Type = type)
-              ][order(-`App sessions`)][1:25][, `Share of app sessions` := pct(`App sessions` / n)]
-}
-feat$idep_top    <- top_downloads("iDEP 2.5.0", n_idep)
-feat$shinygo_top <- top_downloads("ShinyGO", n_go)
+### Count returning networks
 
-# Plot formats: sessions that downloaded a plot as PNG / PDF / SVG
-plots <- app_actions[type == "Plot" & app_group %in% c("iDEP 2.5.0", "iDEP (old version)", "ShinyGO")]
-feat$plot_formats <- plots[, .(
-  `Sessions with a plot download` = uniqueN(container),
-  PNG = uniqueN(container[plot_format %chin% "PNG"]),
-  PDF = uniqueN(container[plot_format %chin% "PDF"]),
-  SVG = uniqueN(container[plot_format %chin% "SVG"]),
-  `PDF or SVG (share)` = pct(uniqueN(container[plot_format %chin% c("PDF", "SVG")]) /
-                               uniqueN(container))), keyby = .(App = app_group)]
+Tables for the **Returning** tab. Start from every shared connection that
+opened an app in the first log, and check whether it opened one again in the
+second log. The same salt gives the same `ip_id` in both logs, so a
+connection that came back has the same ID. Shared research networks get the
+same notes as in the Universities tab.
 
-# Old iDEP vs 2.5.0: share of sessions that downloaded from each main tab
-main_tabs <- c("Pre-process", "Clustering", "PCA", "DEG", "Pathway")
-versions <- sessions[app_group %in% c("iDEP 2.5.0", "iDEP (old version)")]
-versions[, Version := fifelse(app %chin% c("idep250", "idep20", "idep96"), app, "other old iDEP")]
-used <- unique(app_actions[action == "Download" & tab %chin% main_tabs &
-                           container %chin% versions$container, .(container, tab)])
-used[versions, on = "container", Version := i.Version]
-feat$versions <- versions[, .(`App sessions` = .N,
-                              `Uploaded a file` = pct(mean(uploaded)),
-                              `Downloaded anything` = pct(mean(downloaded))), by = Version]
-for (t in main_tabs) {
-  k <- used[tab == t, .(n = .N), by = Version]
-  feat$versions[k, on = "Version", (t) := n]
-  feat$versions[is.na(get(t)), (t) := 0L]
-  feat$versions[, (t) := pct(get(t) / `App sessions`)]
-}
-setorder(feat$versions, -`App sessions`)
-
-# By type of network
-feat$idep_network <- idep[, .(
-  `App sessions`        = .N,
-  `Uploaded a file`     = pct(mean(uploaded)),
-  `Reached Pre-process` = pct(mean(reached_preprocess)),
-  `Reached DEG`         = pct(mean(reached_deg)),
-  `Used Pathway`        = pct(mean(reached_pathway)),
-  `Downloaded anything` = pct(mean(downloaded))), by = .(`Network type` = network_type)][order(-`App sessions`)]
-feat$shinygo_network <- sessions[app_group == "ShinyGO", .(
-  `App sessions`        = .N,
-  `Downloaded anything` = pct(mean(downloaded)),
-  `Downloaded a plot`   = pct(mean(container %chin% app_actions[type == "Plot", container]))),
-  by = .(`Network type` = network_type)][order(-`App sessions`)]
+```{r}
+#| label: returning-code
+#| ref.label: returning
+#| eval: false
+#| echo: true
 ```
 
 ### Cross-check with telemetry
 
-iDEP 2.5.0 also logs its own sessions (telemetry). Telemetry only runs in a
+iDEP 2.5.0 also logs its own sessions (telemetry). The telemetry snapshot
+ends on Oct 24, so this check only covers the October log. Telemetry only runs in a
 real browser, so it has no bots. If nginx's cleaned iDEP 2.5.0 sessions per
 day follow telemetry's, the bot filter is doing its job. Telemetry can count
 a few more, because iDEP's Reset button starts a new telemetry session
@@ -491,62 +1405,23 @@ telemetry database:
 The comparison runs here:
 
 ```{r}
-#| label: telemetry-check
+#| label: telemetry-check-code
+#| ref.label: telemetry-check
+#| eval: false
 #| echo: true
-#| output: false
-
-# Full days both sources cover (nginx misses the first 80 minutes of Oct 15)
-check_days <- seq(as.Date("2026-10-15"), as.Date("2026-10-24"), by = "day")
-
-nginx_all <- requests[app_group == "iDEP 2.5.0" & !is.na(container),
-                      .(day = as.Date(min(time))), by = container][, .N, by = day]
-nginx_clean <- sessions[app_group == "iDEP 2.5.0", .N, by = day]
-tele_daily  <- tele[, .N, by = day]
-
-compare <- rbindlist(list(
-  nginx_clean[, .(day, sessions = N, source = "nginx, after bot removal")],
-  tele_daily[,  .(day, sessions = N, source = "Telemetry")],
-  nginx_all[,   .(day, sessions = N, source = "nginx, before bot removal")]))[day %in% check_days]
-compare[, source := factor(source, levels = c("nginx, after bot removal", "Telemetry",
-                                              "nginx, before bot removal"))]
-
-# Live connections (websocket opens) after bot removal. One app session can
-# have several: a page reload or Reset opens a new one, and so does an
-# automatic reconnect after a network blip.
-nginx_ws <- human[app_group == "iDEP 2.5.0" & status == 101, .N, by = .(day = as.Date(time))]
-
-info$compare_table <- dcast(compare, day ~ source, value.var = "sessions")
-info$compare_table[nginx_ws, on = "day", `nginx live connections, after bot removal` := i.N]
-setnames(info$compare_table, "day", "Day")
-
-tel <- info$compare_table$Telemetry
-info$compare_stats <- rbindlist(lapply(
-  c("nginx, after bot removal", "nginx, before bot removal",
-    "nginx live connections, after bot removal"),
-  function(col) data.table(
-    `nginx measure` = col,
-    `Correlation with telemetry (daily)` = round(cor(info$compare_table[[col]], tel), 2),
-    `Total, Oct 15–24` = sum(info$compare_table[[col]]),
-    `Per telemetry session` = round(sum(info$compare_table[[col]]) / sum(tel), 2))))
-
-info$compare_plot <- ggplot(compare, aes(day, sessions, colour = source)) +
-  geom_line(linewidth = 0.7) +
-  geom_point(size = 2.2) +
-  scale_colour_manual(values = c("#2a78d6", "#eb6834", "#1baf7a")) +
-  scale_x_date(date_breaks = "1 day", date_labels = "%a\n%b %d") +
-  scale_y_continuous(limits = c(0, NA), labels = comma) +
-  labs(x = NULL, y = "iDEP 2.5.0 sessions per day", colour = NULL) +
-  theme_minimal(base_size = 12) +
-  theme(legend.position = "top", panel.grid.minor = element_blank(),
-        panel.grid.major.x = element_blank())
 ```
+
 
 ## Data Wrangling Info
 
-### Does the cleaning work? nginx vs telemetry
+Tables from each cleaning step, to see what was cleaned out.
+
+### Does the cleaning work? nginx vs telemetry (October log only)
 
 iDEP 2.5.0 sessions per day, Oct 15–24 (UTC). Telemetry has no bots, so
-the cleaned nginx line should follow it.
+the cleaned nginx line should follow it. The telemetry snapshot ends on
+Oct 24, so the newer log can't be checked yet; that needs a newer
+telemetry export.
 
 **Result:** the cleaned nginx line follows telemetry day by day
 (correlation 0.97), and telemetry (3,172 sessions) falls between nginx's
@@ -559,9 +1434,7 @@ never went live.
 
 ```{r}
 #| echo: false
-#| fig-width: 10
-#| fig-height: 4
-info$compare_plot
+ptly(info$compare_plot, 360, legend = "outside")
 kable(info$compare_stats)
 ```
 
@@ -579,36 +1452,36 @@ kable(info$compare_table, format.args = list(big.mark = ","))
 ```{r}
 #| echo: false
 kable(info$overview)
+kable(info$logs, format.args = list(big.mark = ","))
 ```
 
-Requests per day (UTC). Weekends (Oct 17–18 and 24) are about half of
-weekdays, which is what people at work look like. Oct 25 is only 2 hours.
+Requests per day (UTC), all traffic before removing bots. Weekends are about
+half of weekdays; the first and last day of each log are partial.
 
 ```{r}
 #| echo: false
-kable(info$per_day, format.args = list(big.mark = ","))
+p <- ggplot(ch$per_day, aes(Day, Requests, text = paste0(format(Day, "%a %b %d"), ": ", num(Requests), " requests"))) +
+  geom_col(fill = one_col, width = 0.8) +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "Requests per day") + theme_report("y")
+ptly(p, 300)
 ```
 
-HTTP status codes (all traffic, before removing bots):
+<details><summary>HTTP status codes</summary>
 
 ```{r}
 #| echo: false
 kable(info$status, format.args = list(big.mark = ","))
 ```
 
-### Which app each request was for
+</details>
 
-How well the linking worked:
+### Which app each request was for
 
 ```{r}
 #| echo: false
 kable(info$linking)
-```
-
-All traffic by app, before removing bots:
-
-```{r}
-#| echo: false
 kable(info$app_groups, format.args = list(big.mark = ","))
 ```
 
@@ -616,7 +1489,7 @@ kable(info$app_groups, format.args = list(big.mark = ","))
 
 ```{r}
 #| echo: false
-kable(info$app_versions, format.args = list(big.mark = ","))
+tbl(info$app_versions, first_width = 160)
 ```
 
 </details>
@@ -632,34 +1505,23 @@ kable(info$kinds, format.args = list(big.mark = ","))
 
 ### Bot removal
 
-Each row shows what that layer removed, and what's left after it.
-A shared connection only counts as removed once *all* its traffic is gone.
+Requests left after each layer (hover for what the layer removed and the
+app sessions left). A shared connection only counts as removed once *all*
+its traffic is gone.
+
+```{r}
+#| echo: false
+hbar(ch$waterfall, xlab = "Requests left", order_by_value = FALSE, height = 280)
+```
+
+<details><summary>Bot removal table, layer 4 reasons, cloud networks, top bots</summary>
 
 ```{r}
 #| echo: false
 kable(info$waterfall, format.args = list(big.mark = ","))
-```
-
-Layer 4, by reason (first matching reason per client):
-
-```{r}
-#| echo: false
 kable(info$behaviour, format.args = list(big.mark = ","))
-```
-
-Cloud and hosting networks: how many clients were kept (they are only
-removed if they fail another check).
-
-```{r}
-#| echo: false
 kable(info$kept_cloud, format.args = list(big.mark = ","))
-```
-
-<details><summary>Top self-identified bots (layer 1)</summary>
-
-```{r}
-#| echo: false
-kable(info$top_bots, format.args = list(big.mark = ","))
+tbl(info$top_bots, first_width = 400)
 ```
 
 </details>
@@ -675,8 +1537,6 @@ kable(info$human_apps, format.args = list(big.mark = ","))
 
 ### Traffic sources
 
-How well app sessions were matched to the landing page visit before them:
-
 ```{r}
 #| echo: false
 kable(info$source_linking)
@@ -686,14 +1546,12 @@ kable(info$source_linking)
 
 ```{r}
 #| echo: false
-kable(info$source_sites, format.args = list(big.mark = ","))
+tbl(info$source_sites, first_width = 160)
 ```
 
 </details>
 
 ### Features: naming downloads
-
-How many in-app downloads could be placed in a part of the app:
 
 ```{r}
 #| echo: false
@@ -704,7 +1562,7 @@ kable(info$features_check)
 
 ```{r}
 #| echo: false
-kable(info$feature_names, format.args = list(big.mark = ","))
+tbl(info$feature_names, first_width = 140)
 ```
 
 </details>
@@ -712,8 +1570,8 @@ kable(info$feature_names, format.args = list(big.mark = ","))
 ### Local installs (Docker / scripts)
 
 Database downloads by tools such as `curl`, counted apart from the
-browser traffic (see the Data Wrangling tab). These show that someone set up
-iDEP on their own machine, not how they used it.
+browser traffic. These show that someone set up iDEP on their own machine,
+not how they used it.
 
 ```{r}
 #| echo: false
@@ -725,253 +1583,10 @@ kable(info$local_install_tools, format.args = list(big.mark = ","))
 
 ```{r}
 #| echo: false
-kable(info$local_install_files, format.args = list(big.mark = ","))
+tbl(info$local_install_files, first_width = 140)
 ```
 
 </details>
-
-## Areas
-
-Where app sessions come from, after bot removal (Oct 15–25, 2026).
-A **shared connection** is one hashed address: it can be one person, a
-household, a lab or a whole university. A shared connection is
-**returning** if it opened apps on 2 or more different days. **Days active**
-counts the days an area had any app session (the log covers 11 calendar
-days; the first and last are partial).
-
-Counts are estimates. A campus behind one address counts once, so app
-sessions are the better measure of how much an area uses the apps. A home
-connection whose address changes can look like several.
-
-```{r}
-#| echo: false
-kable(areas$overall, format.args = list(big.mark = ","))
-```
-
-### By type of network
-
-```{r}
-#| echo: false
-kable(areas$network_type, format.args = list(big.mark = ","))
-```
-
-### Top 20 countries
-
-```{r}
-#| echo: false
-kable(head(areas$country, 20), format.args = list(big.mark = ","))
-```
-
-### Top 25 universities and research networks
-
-National research networks (Jisc, National Knowledge Network, DFN, Renater,
-GARR, SURF, ...) carry many universities each, so they rank high.
-
-```{r}
-#| echo: false
-kable(head(areas$university, 25), format.args = list(big.mark = ","))
-```
-
-### Top 25 networks of any type
-
-```{r}
-#| echo: false
-kable(head(areas$network, 25), format.args = list(big.mark = ","))
-```
-
-### Top 25 cities
-
-```{r}
-#| echo: false
-kable(head(areas$city, 25), format.args = list(big.mark = ","))
-```
-
-### Where app sessions come from
-
-The website someone was on just before opening an app (its referrer).
-Browsers usually send only the site, so we see "Google" but not the search,
-and "a Moodle" but not the course. **Direct / unknown** is a bookmark, a
-typed address, a link in an email or PDF, or a browser that hides where it
-came from. **Reload of an open tab** is an app page that was already open
-and was used again hours later (or opened before the log started), so its
-original source isn't known.
-
-```{r}
-#| echo: false
-kable(sources$overall, format.args = list(big.mark = ","))
-```
-
-#### By app
-
-```{r}
-#| echo: false
-kable(sources$by_app, format.args = list(big.mark = ","))
-```
-
-#### By type of network
-
-```{r}
-#| echo: false
-kable(sources$by_network, format.args = list(big.mark = ","))
-```
-
-#### Top 12 countries
-
-```{r}
-#| echo: false
-kable(sources$by_country, format.args = list(big.mark = ","))
-```
-
-#### Top 25 outside websites
-
-```{r}
-#| echo: false
-kable(sources$top_sites, format.args = list(big.mark = ","))
-```
-
-#### AI assistants
-
-```{r}
-#| echo: false
-kable(sources$ai, format.args = list(big.mark = ","))
-```
-
-#### Course sites
-
-Course pages that link to the apps show where they are taught.
-
-```{r}
-#| echo: false
-kable(sources$course, format.args = list(big.mark = ","))
-```
-
-#### From our own site
-
-Real links from our own pages. Reloads are not in here: they are credited
-to the earlier source, or counted as **Reload of an open tab**.
-
-```{r}
-#| echo: false
-kable(sources$own_site, format.args = list(big.mark = ","))
-```
-
-#### Drop-off: landing page visits that opened an app
-
-Of all visits to an app's landing page from each source, how many led to an
-app session within 10 minutes. Several visits before one session (e.g.
-reloading the page) each count as a visit.
-
-```{r}
-#| echo: false
-kable(sources$dropoff, format.args = list(big.mark = ","))
-```
-
-### Local installs (Docker / scripts), by network
-
-Networks that downloaded iDEP's database with a tool. These are not app
-sessions on this server: the app then runs on their own machine.
-
-```{r}
-#| echo: false
-kable(areas$local_installs, format.args = list(big.mark = ","))
-```
-
-## Features
-
-What people do inside the apps, after bot removal (Oct 15–25, 2026).
-Everything is counted in **app sessions**. The signals are the files people
-download (each named after the part of the app it came from), file uploads,
-and for iDEP 2.x the gene tables of the Pre-process and DEG tabs. A
-download is a strong sign someone got something useful, but people who
-only look at a result don't download it, so these are **floors**, not
-totals. iDEP 2.5.0's own telemetry has much more detail on its features;
-nginx also covers ShinyGO and the old iDEP versions.
-
-### iDEP 2.5.0, step by step
-
-How far iDEP 2.5.0 sessions got. **Reached** Pre-process and DEG counts
-sessions whose gene table loaded (looking is enough). Pathway only shows up
-through its downloads, so its count is low.
-
-```{r}
-#| echo: false
-kable(feat$funnel, format.args = list(big.mark = ","))
-```
-
-### iDEP 2.5.0: downloads by tab
-
-Sessions that downloaded something from each tab, and what kind of file
-(sessions per type; one session can download several types).
-
-```{r}
-#| echo: false
-kable(feat$idep_parts, format.args = list(big.mark = ","))
-```
-
-<details><summary>Top 25 iDEP 2.5.0 downloads</summary>
-
-```{r}
-#| echo: false
-kable(feat$idep_top, format.args = list(big.mark = ","))
-```
-
-</details>
-
-### ShinyGO: downloads by part of the app
-
-ShinyGO has no uploads (gene lists are pasted in), so downloads are the
-only signal.
-
-```{r}
-#| echo: false
-kable(feat$shinygo_parts, format.args = list(big.mark = ","))
-```
-
-<details><summary>Top 25 ShinyGO downloads</summary>
-
-```{r}
-#| echo: false
-kable(feat$shinygo_top, format.args = list(big.mark = ","))
-```
-
-</details>
-
-### Plot formats
-
-Sessions that downloaded a plot, by format. PDF and SVG are vector formats,
-the kind journals ask for, so they hint at figures made for papers.
-
-```{r}
-#| echo: false
-kable(feat$plot_formats, format.args = list(big.mark = ","))
-```
-
-### Old iDEP vs iDEP 2.5.0
-
-Share of each version's app sessions that uploaded a file, downloaded
-anything, and downloaded from each main tab. idep96 uses different download
-names, so its tabs are matched by a short list.
-
-```{r}
-#| echo: false
-kable(feat$versions, format.args = list(big.mark = ","))
-```
-
-### By type of network
-
-iDEP 2.5.0:
-
-```{r}
-#| echo: false
-kable(feat$idep_network, format.args = list(big.mark = ","))
-```
-
-ShinyGO:
-
-```{r}
-#| echo: false
-kable(feat$shinygo_network, format.args = list(big.mark = ","))
-```
 
 :::
 

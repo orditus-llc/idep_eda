@@ -8,13 +8,16 @@
 # in the list `info`.
 #
 # Run after 01_anonymize_nginx.R, from anywhere:
-#   Rscript nginx_analysis/02_clean_nginx.R [nginx_anon_10_24_2026.rds]
-# (defaults to the newest nginx_anon_*.rds in the data folder, see paths.R)
+#   Rscript nginx_analysis/02_clean_nginx.R [nginx_anon_10_24_2026.rds ...]
+# (defaults to every nginx_anon_*.rds in the data folder, see paths.R; the
+#  logs are stacked into one table, each request labelled by its `log`)
 #
-# Writes nginx_clean_<log date>.rds to the same folder, a list of:
-#   requests:    every request with its labels; people = is.na(removed_by)
+# Writes to the same folder nginx_clean_combined.rds (several logs) or
+# nginx_clean_<log date>.rds (one log), a list of:
+#   requests:    every request with its labels and log; people = is.na(removed_by)
 #   connections: one row per shared connection (ip_id), with network_type
 #   sessions:    one row per live app session, with where it came from (source)
+#                and whether its connection had sessions in several logs
 #   landing_visits: app landing page loads, their source and whether an app opened
 #   app_actions: uploads and downloads inside app sessions, with part of the app and type
 #   local_installs: database downloads by tools (Docker / local installs)
@@ -44,35 +47,63 @@ script_dir <- local({
 source(file.path(script_dir, "paths.R"))  # data_dir, newest_file()
 
 args <- commandArgs(TRUE)
-anon_path <- if (length(args)) {
-  if (file.exists(args[1])) args[1] else file.path(data_dir, args[1])
+anon_paths <- if (length(args)) {
+  ifelse(file.exists(args), args, file.path(data_dir, args))
 } else {
-  newest_file(data_dir, r'(^nginx_anon_.*\.rds$)')
+  list.files(data_dir, pattern = r'(^nginx_anon_.*\.rds$)', full.names = TRUE)
 }
-out_path <- file.path(dirname(anon_path), sub("^nginx_anon_", "nginx_clean_", basename(anon_path)))
+if (!length(anon_paths)) stop("No nginx_anon_*.rds in ", normalizePath(data_dir, mustWork = FALSE))
+# One log: nginx_clean_<log date>.rds; several logs: nginx_clean_combined.rds
+out_path <- file.path(dirname(anon_paths[1]),
+                      if (length(anon_paths) > 1) "nginx_clean_combined.rds"
+                      else sub("^nginx_anon_", "nginx_clean_", basename(anon_paths)))
 
 # Tables for the report's Data Wrangling Info tab are collected here
 info <- list()
 
 # ---- read-data ----
 
-# The anonymized table from 01_anonymize_nginx.R: no IP addresses, each IP
-# replaced by a salted hash (ip_id) = one shared connection
-anon <- readRDS(anon_path)
+# The anonymized tables from 01_anonymize_nginx.R: no IP addresses, each IP
+# replaced by a salted hash (ip_id) = one shared connection. Several logs are
+# stacked; the same salt gives the same ip_id for the same IP in every log.
+anons <- lapply(anon_paths, readRDS)
+anons <- anons[order(vapply(anons, function(a) as.numeric(min(a$requests$time)), 0))]
+# Each log is labelled by its file date, e.g. "10_24_2026"
+log_label <- function(a) sub(r'(^nginx_log_(.*)\.txt$)', r'(\1)', a$info$source_log)
+log_levels <- vapply(anons, log_label, "")
 
-requests    <- anon$requests  # one row per request
-connections <- anon$ips       # one row per shared connection (ip_id)
+requests <- rbindlist(lapply(anons, function(a) a$requests[, log := log_label(a)]))
+requests[, log := factor(log, levels = log_levels)]
+setkey(requests, time)
+
+# One row per shared connection (ip_id). The location comes from the IP, so
+# it's the same in every log as long as the same location database was used.
+connections <- rbindlist(lapply(anons, function(a) a$ips[, log := log_label(a)]))
+conn_logs   <- connections[, .(n_logs = uniqueN(log)), by = ip_id]
+connections <- unique(connections, by = "ip_id")[, log := NULL]
+geo_dbs     <- unique(unlist(lapply(anons, function(a) a$info$geo_database)))
+source_logs <- vapply(anons, function(a) a$info$source_log, "")
+attribution <- anons[[1]]$info$attribution
+rm(anons); invisible(gc())
 
 info$overview <- data.table(
-  Item  = c("Source log", "First request (UTC)", "Last request (UTC)", "Requests",
-            "Shared connections (hashed IPs)", "Countries", "Location database"),
-  Value = c(anon$info$source_log,
+  Item  = c("Source logs", "First request (UTC)", "Last request (UTC)", "Requests",
+            "Shared connections (hashed IPs)", "Shared connections in more than one log",
+            "Countries", "Location database"),
+  Value = c(paste(source_logs, collapse = ", "),
             format(min(requests$time), "%Y-%m-%d %H:%M"),
             format(max(requests$time), "%Y-%m-%d %H:%M"),
             format(nrow(requests), big.mark = ","),
             format(nrow(connections), big.mark = ","),
+            format(sum(conn_logs$n_logs > 1), big.mark = ","),
             uniqueN(connections$country),
-            paste(anon$info$geo_database, collapse = ", ")))
+            paste(geo_dbs, collapse = ", ")))
+
+# Each log's time range: the gap between logs has no data
+info$logs <- requests[, .(`First request (UTC)` = format(min(time), "%Y-%m-%d %H:%M"),
+                          `Last request (UTC)`  = format(max(time), "%Y-%m-%d %H:%M"),
+                          Requests              = .N,
+                          `Shared connections`  = uniqueN(ip_id)), keyby = .(Log = log)]
 
 info$per_day <- requests[, .(Requests = .N), by = .(Day = as.Date(time))]
 info$status  <- requests[, .(Requests = .N), by = .(Status = status)][order(-Requests)]
@@ -287,7 +318,10 @@ human[, client := NULL]
 uni_re <- paste0(
   r'((?i)univ|college|institut|research|education|academ|school|polytechn|hochschul)',
   r'(|ecole|science|ciencia|jisc|knowledge network|forschung|renater|garr|surf b\.v)',
-  r'(|sunet|cernet|rnp|aarnet|canarie|internet2|rediris|red\.es|nordunet|funet|switch)')
+  r'(|sunet|cernet|rnp|aarnet|canarie|internet2|rediris|red\.es|nordunet|funet|switch)',
+  # Andalusia's regional government network: carries public universities,
+  # hospitals and schools (treated as a shared regional network in the report)
+  r'(|junta de andalucia)')
 
 connections[, network_type := fcase(
   grepl(cloud_re, asn_org, perl = TRUE), "Cloud / hosting",
@@ -296,6 +330,7 @@ connections[, network_type := fcase(
 
 sessions <- human[!is.na(container), .(
   ip_id     = ip_id[1],
+  log       = log[1],
   app       = app[!is.na(app)][1],
   app_group = app_group[1],
   start     = min(time),
@@ -311,6 +346,11 @@ sessions[connections, on = "ip_id", `:=`(
 # A shared connection is "returning" if it opened apps on 2+ different days
 conn_days <- sessions[, .(days = uniqueN(day)), by = ip_id]
 sessions[conn_days, on = "ip_id", returning := i.days >= 2]
+
+# Stronger sign of coming back: app sessions in more than one log (weeks apart)
+sess_logs <- sessions[, .(logs = uniqueN(log)), by = ip_id]
+sessions[sess_logs, on = "ip_id", in_several_logs := i.logs >= 2]
+rm(conn_days, sess_logs)
 
 # ---- traffic-sources ----
 
@@ -383,7 +423,9 @@ reload_details <- c("Same app page (reload / back)", "Other page: /app_proxy/")
 landing[, reload := source == "Our own site" & source_detail %chin% reload_details]
 orig <- landing[reload == FALSE, .(ip_id, user_agent, time, o_source = source, o_detail = source_detail)]
 setkey(orig, ip_id, user_agent, time)
-hit <- orig[landing[reload == TRUE], on = .(ip_id, user_agent, time), roll = 7200, .(o_source, o_detail)]
+# (mult = "last": two loads in the same second would otherwise both match)
+hit <- orig[landing[reload == TRUE], on = .(ip_id, user_agent, time), roll = 7200,
+            mult = "last", .(o_source, o_detail)]
 landing[reload == TRUE, `:=`(o_source = hit$o_source, o_detail = hit$o_detail)]
 landing[!is.na(o_source), `:=`(source = o_source, source_detail = o_detail)]
 # The rest are tabs opened earlier (hours later, or before the log started):
@@ -400,7 +442,7 @@ first_req <- human[container %chin% sessions$container,
 # Last landing page load at most 10 minutes before the session started
 setkey(landing, ip_id, user_agent, time)
 src <- landing[first_req, on = .(ip_id, user_agent, time = start), roll = 600,
-               .(container, source, source_detail)]
+               mult = "last", .(container, source, source_detail)]
 sessions[src, on = "container", `:=`(source = i.source, source_detail = i.source_detail)]
 sessions[is.na(source), `:=`(source = factor("Direct / unknown", levels = source_levels),
                              source_detail = "(no landing page found)")]
@@ -408,7 +450,7 @@ sessions[is.na(source), `:=`(source = factor("Direct / unknown", levels = source
 # Drop-off: did a landing page visit lead to an app session within 10 minutes?
 setkey(first_req, ip_id, user_agent, start)
 landing[, opened_app := !is.na(first_req[landing, on = .(ip_id, user_agent, start = time),
-                                         roll = -600, x.container])]
+                                         roll = -600, mult = "first", x.container])]
 landing_visits <- landing[, .(ip_id, time = lp_time, app = landing_app, source, source_detail, opened_app)]
 landing_visits[connections, on = "ip_id", `:=`(country = i.country, network_type = i.network_type)]
 
@@ -554,9 +596,9 @@ saveRDS(list(requests       = requests,
              app_actions    = app_actions,
              local_installs = local_installs,
              info        = info,
-             source      = list(anon_file   = basename(anon_path),
-                                source_log  = anon$info$source_log,
-                                attribution = anon$info$attribution,
+             source      = list(anon_files  = basename(anon_paths),
+                                source_logs = source_logs,
+                                attribution = attribution,
                                 created     = Sys.time())),
         out_path)
 

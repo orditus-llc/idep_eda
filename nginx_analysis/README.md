@@ -21,7 +21,7 @@ comes back, based on the server's nginx access logs. The report is
 1. Install R packages:
    ```r
    install.packages(c("data.table", "openssl", "scales", "ggplot2", "knitr",
-                      "DBI", "RSQLite", "rmarkdown"))
+                      "plotly", "reactable", "htmltools", "DBI", "RSQLite", "rmarkdown"))
    ```
    and [Quarto](https://quarto.org) to render the report.
 2. Download the free DB-IP Lite databases (city and ASN, CSV) from
@@ -57,14 +57,16 @@ the repo root:
 
 ```
 Rscript nginx_analysis/01_anonymize_nginx.R    # raw log -> nginx_anon_<date>.rds  (~5 min)
-Rscript nginx_analysis/02_clean_nginx.R        # labels, bot filter, sessions -> nginx_clean_<date>.rds
+Rscript nginx_analysis/02_clean_nginx.R        # all logs combined: labels, bot filter, sessions -> nginx_clean_combined.rds
 Rscript nginx_analysis/03_clean_telemetry.R    # telemetry -> telemetry_sessions_<date>.rds
 cd nginx_analysis
 quarto render nginx_analysis.qmd
 ```
 
-Each script uses the newest matching input by default; pass a file name to
-pick another. The report reads the newest `nginx_clean_*.rds` and
+01 and 03 use the newest matching input by default; pass a file name to
+pick another. 02 stacks every `nginx_anon_*.rds` (the same salt gives the
+same `ip_id` in every log, so connections match across logs); pass file
+names to use only those. The report reads the newest `nginx_clean_*.rds` and
 `telemetry_sessions_*.rds`.
 
 ## Files
