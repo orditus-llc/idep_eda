@@ -231,8 +231,23 @@ cloud_re <- paste0(
 # Old browsers and cloud networks are NOT removed on their own: some people
 # run the apps from Docker images or cloud machines. cloud_re is still used to
 # report how much traffic comes from cloud networks.
+# A real browser's user agent starts with "Mozilla/5.0 (" (old IE: 4.0) and
+# names the browser with a version (Chrome/158, Firefox/160, Safari/604, ...)
+# or an app's built-in browser (WeChat, LINE, Instagram, ...). Anything else
+# is software: link previewers, crawlers, Apple's background fetchers, and a
+# fake iPhone signature (".. AppleWebKit/605.1.15 (KHTML, like Gecko)
+# Mobile/15E148" with no browser name) that crawls from thousands of
+# connections. A "+https://..." link in the user agent marks a crawler.
+browser_re <- paste0(
+  r'((Chrome|Chromium|CriOS|Firefox|FxiOS|Safari|Edg|EdgiOS|EdgA|OPR|Opera|SamsungBrowser)/\d)',
+  r'(|(YaBrowser|Vivaldi|UCBrowser|Trident)/\d|MSIE \d)',
+  r'(|MicroMessenger|Line/|FBAN|FBAV|Instagram|GSA/|DingTalk|Weibo|QQ/|baiduboxapp|Snapchat|LinkedInApp)')
+
 ua_flags <- unique(requests[, .(user_agent)])
-ua_flags[, ua_bot := is.na(user_agent) | grepl(bot_ua_re, user_agent, perl = TRUE)]
+ua_flags[, real_browser := grepl(r'(^Mozilla/[45]\.0 \()', user_agent) &
+                           grepl(browser_re, user_agent, perl = TRUE) &
+                           !grepl(r'(https?://)', user_agent)]
+ua_flags[, ua_bot := is.na(user_agent) | grepl(bot_ua_re, user_agent, perl = TRUE) | !real_browser]
 conn_flags <- connections[, .(ip_id, is_private, is_sdsu,
                               is_cloud = grepl(cloud_re, asn_org, perl = TRUE))]
 
@@ -249,10 +264,30 @@ clients <- requests[, .(
 peak <- requests[, .N, by = .(client, minute = as.integer(as.numeric(time) %/% 60))
                  ][, .(peak_per_min = max(N)), by = client]
 clients[peak, on = "client", peak_per_min := i.peak_per_min]
+# Page loads per minute: a person reloads a few times a minute at most (the
+# busiest live client in the logs: 31), a scripted browser hundreds of times
+page_peak <- requests[kind == "Page", .N, by = .(client, minute = as.integer(as.numeric(time) %/% 60))
+                      ][, .(page_peak = max(N)), by = client]
+clients[page_peak, on = "client", page_peak := i.page_peak]
+clients[is.na(page_peak), page_peak := 0L]
+# Clients whose app sessions are all empty and short (3 or more sessions,
+# each under 2 minutes, with no data loaded, no upload and no download):
+# the app was opened again and again but never used
+live_sess <- requests[container %chin% live_containers, .(
+  client = client[1],
+  empty_short = !any(kind %chin% c("Upload", "Download") | grepl("/dataobj/", path, fixed = TRUE)) &
+                as.numeric(difftime(max(time), min(time), units = "mins")) < 2), by = container]
+auto <- live_sess[, .(auto_sessions = .N >= 3 & all(empty_short)), by = client]
+clients[auto, on = "client", auto_sessions := i.auto_sessions]
+clients[is.na(auto_sessions), auto_sessions := FALSE]
+rm(page_peak, live_sess, auto)
 clients[ua_flags, on = "user_agent", ua_bot := i.ua_bot]
 clients[conn_flags, on = "ip_id", `:=`(is_private = i.is_private, is_sdsu = i.is_sdsu, is_cloud = i.is_cloud)]
 
+# The first two reasons apply even to clients with a live app session
 clients[, behaviour := fcase(
+  page_peak > 100,        "More than 100 page loads in a minute",
+  auto_sessions,          "Every app session empty and under 2 minutes",
   live,                   NA_character_,
   robots,                 "Fetched robots.txt",
   !assets,               "Never loaded the page's own files",
@@ -260,7 +295,7 @@ clients[, behaviour := fcase(
   default = NA_character_)]
 
 clients[, layer := fcase(
-  ua_bot,                      "1. Self-identified bots",
+  ua_bot,                      "1. Bots and non-browser software",
   probe & !live,               "2. Scanners",
   is_private | (is_sdsu & !live), "3. Infrastructure",
   !is.na(behaviour),           "4. Behaves like a bot",
@@ -277,7 +312,7 @@ requests[removed_by != "4. Behaves like a bot", bot_reason := NA_character_]
 human <- requests[is.na(removed_by)]
 
 # Waterfall: what's left after each layer
-layers <- c("1. Self-identified bots", "2. Scanners", "3. Infrastructure",
+layers <- c("1. Bots and non-browser software", "2. Scanners", "3. Infrastructure",
             "4. Behaves like a bot", "5. App session never went live")
 info$waterfall <- rbindlist(lapply(c("0. All traffic", layers), function(L) {
   left <- requests[is.na(removed_by) | removed_by > L]
@@ -296,7 +331,7 @@ info$behaviour <- requests[removed_by == "4. Behaves like a bot",
                            .(Requests = .N, `Shared connections` = uniqueN(ip_id)),
                            by = .(Reason = bot_reason)][order(-Requests)]
 
-info$top_bots <- requests[removed_by == "1. Self-identified bots",
+info$top_bots <- requests[removed_by == "1. Bots and non-browser software",
                           .(Requests = .N, `Shared connections` = uniqueN(ip_id)),
                           by = .(`User agent` = fifelse(is.na(user_agent), "(empty)",
                                                         substr(user_agent, 1, 90)))
@@ -382,7 +417,8 @@ landing <- human[kind == "Page" & is.na(container) & !is.na(app),
                  .(ip_id, user_agent, time, lp_time = time, landing_app = app, path, referrer)]
 landing[, host := host_of(referrer)]
 # A site reached by a bare IP address gets no name (no IPs in the report)
-landing[grepl(r'(^\d{1,3}(\.\d{1,3}){3}$|^\[?[0-9a-f:]+\]?$)', host, perl = TRUE),
+# ("<ip>" is where 01_anonymize_nginx.R scrubbed a client's own address)
+landing[grepl(r'(^\d{1,3}(\.\d{1,3}){3}$|^\[?[0-9a-f:]+\]?$|^<ip>$)', host, perl = TRUE),
         host := "(site with an IP address)"]
 # Links from ChatGPT carry ?utm_source=chatgpt.com even when the referrer is hidden
 landing[, utm := fifelse(grepl("utm_source=", path, fixed = TRUE),

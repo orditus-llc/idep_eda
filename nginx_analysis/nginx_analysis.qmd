@@ -709,6 +709,105 @@ ch$waterfall <- info$waterfall[, .(label = Step, value = Requests,
 ch$per_day <- info$per_day[, .(Day, Requests)]
 ```
 
+```{r}
+#| label: old-idep
+#| include: false
+
+# ---- Old iDEP: who still uses the old versions ----
+old_g   <- "iDEP (old version)"
+old_col <- app_cols[[old_g]]
+idep_s  <- sessions[app_group %in% c("iDEP 2.5.0", old_g)]
+# The four biggest old versions by name, the rest (idep73 ... idep95) together
+main_old <- c("idep20", "idep96", "idep11", "idep210")
+idep_s[, version := factor(fcase(app_group == "iDEP 2.5.0", "iDEP 2.5.0",
+                                 app %chin% main_old,       app,
+                                 default =                  "Other old"),
+                           levels = c("iDEP 2.5.0", main_old, "Other old"))]
+olds <- idep_s[app_group == old_g]
+
+# Each shared connection: old versions only, both, or iDEP 2.5.0 only
+use_levels <- c("Only old iDEP", "Both", "Only iDEP 2.5.0")
+conn_mix <- idep_s[, .(old = any(app_group == old_g), new = any(app_group == "iDEP 2.5.0")),
+                   by = .(ip_id, network_type)]
+conn_mix[, Uses := factor(fcase(old & !new, "Only old iDEP", old & new, "Both",
+                                default = "Only iDEP 2.5.0"), levels = use_levels)]
+both_ids <- conn_mix[Uses == "Both", ip_id]
+
+old <- list()
+old$n         <- nrow(olds)
+old$share     <- nrow(olds) / nrow(idep_s)
+old$conns     <- uniqueN(olds$ip_id)
+old$n_countries <- uniqueN(olds$country)
+old$only_old  <- conn_mix[old == TRUE, mean(!new)]
+
+# Versions. The logs differ in length, so the trend is in sessions per day.
+log_days <- log_periods[, .(log, days = as.numeric(difftime(to, from, units = "days")))]
+per_day  <- function(x, l) round(sum(x == l) / log_days[log == l, days], 1)
+old$versions <- olds[, .(
+  `App sessions`        = .N,
+  `Shared connections`  = uniqueN(ip_id),
+  Countries             = uniqueN(country),
+  `Per day, first log`  = per_day(log, first_log),
+  `Per day, second log` = per_day(log, second_log),
+  `Uploaded a file`     = pct(mean(uploaded)),
+  `Downloaded anything` = pct(mean(downloaded)),
+  `Median minutes`      = round(median(minutes))), by = .(Version = app)][order(-`App sessions`)]
+setnames(old$versions, gsub("first log", lab1, gsub("second log", lab2, names(old$versions))))
+
+ch$old_versions <- merge(olds[, .N, by = .(version, log)], log_days, by = "log")
+ch$old_versions[, `:=`(value = N / days, period = factor(log_lab[as.character(log)], levels = c(lab1, lab2)))]
+ch$old_versions[, text := paste0(version, ", ", period, ": ", round(value, 1), " app sessions per day (",
+                                 num(N), " in all)")]
+
+# Old only / both / 2.5.0 only, by type of network (share of connections)
+mix <- rbind(conn_mix[, .(label = "All networks", Uses)], conn_mix[, .(label = network_type, Uses)])
+ch$old_mix <- mix[, .N, by = .(label, group = Uses)][, value := N / sum(N), by = label]
+ch$old_mix[, text := paste0(label, "<br>", group, ": ", percent(value, 0.1), " (", num(N), " connections)")]
+mix_levels <- c("All networks", "University / research", "Internet provider / other", "Cloud / hosting")
+old$mix <- dcast(mix[, .N, by = .(`Networks` = factor(label, levels = mix_levels), Uses)],
+                 Networks ~ Uses, value.var = "N", fill = 0)
+old$mix[, `Share only old` := pct(`Only old iDEP` / (`Only old iDEP` + Both + `Only iDEP 2.5.0`))]
+
+# Countries: share of each country's iDEP sessions on an old version
+old$countries <- idep_s[, .(
+  `iDEP sessions`           = .N,
+  `iDEP 2.5.0`              = sum(app_group == "iDEP 2.5.0"),
+  `Old iDEP`                = sum(app_group == old_g),
+  `Share old`               = mean(app_group == old_g),
+  `Connections on old iDEP` = uniqueN(ip_id[app_group == old_g])), by = .(Country = country)
+  ][`Old iDEP` > 0][order(-`Old iDEP`)]
+ch$old_countries <- old$countries[`iDEP sessions` >= 50][order(-`Share old`)][1:20][, .(
+  label = Country, value = `Share old`,
+  text = paste0(Country, ": ", percent(`Share old`, 0.1), " of ", num(`iDEP sessions`),
+                " iDEP sessions on an old version")) ]
+old$countries[, `Share old` := pct(`Share old`)]
+
+# Networks on old versions
+old$networks <- idep_s[, .(
+  `Network type`            = network_type[1],
+  Country                   = top1(country),
+  `Old iDEP`                = sum(app_group == old_g),
+  `iDEP 2.5.0`              = sum(app_group == "iDEP 2.5.0"),
+  `Connections on old iDEP` = uniqueN(ip_id[app_group == old_g]),
+  `Of those, also on 2.5.0` = uniqueN(ip_id[app_group == old_g & ip_id %chin% both_ids]),
+  `Days on old iDEP`        = uniqueN(day[app_group == old_g]),
+  Versions                  = paste(sort(unique(app[app_group == old_g])), collapse = ", ")),
+  by = asn_org][`Old iDEP` > 0][order(-`Old iDEP`)]
+ch$old_networks <- old$networks[1:15, .(
+  label = short_label(short_net(asn_org), 40), value = `Old iDEP`,
+  text = paste0(net_name(asn_org), "<br>", num(`Old iDEP`), " old iDEP sessions from ",
+                `Connections on old iDEP`, " connections on ", `Days on old iDEP`, " days<br>", Versions))]
+old$networks[, asn_org := net_name(asn_org)]
+setnames(old$networks, "asn_org", "Network")
+
+# Where old iDEP sessions come from, next to iDEP 2.5.0
+ch$old_src <- idep_s[, .N, by = .(label = version, group = src5(source))]
+ch$old_src[, value := N / sum(N), by = label]
+ch$old_src[, text := paste0(label, "<br>", group, ": ", percent(value, 0.1), " (", num(N), " app sessions)")]
+old$sources <- source_share("version", idep_s)
+old$search <- idep_s[, .(search = mean(source == "Search engine")), keyby = .(old = app_group == old_g)]
+```
+
 ::: {.panel-tabset}
 
 ## Summary
@@ -743,6 +842,9 @@ tiles(`App sessions` = num(n_sess),
   `r percent(src_share["AI assistant", share], 0.1)`.
 - **iDEP 2.5.0:** `r feat$funnel$"Share of opened"[2]` of sessions upload a file
   and `r feat$funnel$"Share of opened"[4]` reach the DEG tab.
+- **Old iDEP versions** are still `r percent(old$share, 1)` of iDEP sessions,
+  falling between the logs; `r percent(old$only_old, 1)` of the connections
+  that use them never opened iDEP 2.5.0 (see the **Old iDEP** tab).
 
 ### App sessions per day
 
@@ -951,6 +1053,152 @@ tbl(uni$by_city, first_width = 160)
 
 :::
 
+## Old iDEP
+
+Who still opens an old version of iDEP (`/idep20/`, `/idep96/`, ...)
+instead of iDEP 2.5.0 (`/idep/`), `r periods`.
+
+```{r}
+#| echo: false
+tiles(`Old iDEP app sessions` = num(old$n),
+      `Share of all iDEP sessions` = percent(old$share, 0.1),
+      `Shared connections` = num(old$conns),
+      Countries = old$n_countries,
+      `Of those connections, never opened 2.5.0` = percent(old$only_old, 1))
+```
+
+**Key findings**
+
+- **Two versions are almost all of it:** idep20 (`r num(old$versions[Version == "idep20", "App sessions"][[1]])`
+  app sessions) and idep96 (`r num(old$versions[Version == "idep96", "App sessions"][[1]])`).
+  Everything older than idep96 has a few dozen sessions at most.
+- **Use is falling, not growing:** per day, idep96 dropped from
+  `r old$versions[Version == "idep96"][[5]]` to `r old$versions[Version == "idep96"][[6]]`
+  app sessions between the logs, and idep20 from `r old$versions[Version == "idep20"][[5]]`
+  to `r old$versions[Version == "idep20"][[6]]`.
+- **Most of these connections stick to the old version:**
+  `r percent(old$only_old, 1)` of them never opened iDEP 2.5.0. Universities
+  are no more likely to use old versions than home connections.
+- **Search engines still send people to old versions:**
+  `r old$sources[version == "idep20", "Search engine"][[1]]` of idep20 sessions
+  come from a search, against `r old$sources[version == "iDEP 2.5.0", "Search engine"][[1]]`
+  for iDEP 2.5.0. AI assistants send almost nobody to an old version.
+- **Some countries lean on old versions:** Switzerland, Russia and Portugal
+  open an old version in more than half of their iDEP sessions (each mostly
+  a handful of networks).
+
+### Which old versions, and the trend
+
+App sessions **per day** in each log (the logs differ in length).
+
+```{r}
+#| echo: false
+d <- copy(ch$old_versions)
+d[, version := factor(version, levels = rev(levels(idep_s$version)[-1]))]
+p <- ggplot(d, aes(value, version, fill = period, text = text)) +
+  geom_col(width = 0.7, position = position_dodge2(reverse = TRUE, preserve = "single")) +
+  scale_fill_manual(values = setNames(c(gray_col, old_col), c(lab1, lab2))) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "App sessions per day", y = NULL) + theme_report("x")
+ptly(p, 320, legend = "top")
+```
+
+<details><summary>Every old version</summary>
+
+```{r}
+#| echo: false
+tbl(old$versions, first_width = 90)
+```
+
+</details>
+
+### Old only, both, or iDEP 2.5.0 only
+
+Share of the shared connections that opened iDEP, by which versions they
+opened.
+
+```{r}
+#| echo: false
+p <- ggplot(ch$old_mix, aes(value, factor(label, levels = rev(mix_levels)), fill = group, text = text)) +
+  geom_col(width = 0.6, position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = setNames(c(old_col, "#f2a600", app_cols[["iDEP 2.5.0"]]), use_levels)) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Share of connections that opened iDEP", y = NULL) + theme_report("x")
+ptly(p, 260, legend = "top")
+```
+
+### Countries
+
+Share of each country's iDEP sessions on an old version (the 20 highest,
+among countries with at least 50 iDEP sessions).
+
+```{r}
+#| echo: false
+hbar(ch$old_countries, xlab = "Share of iDEP sessions on an old version", fill = old_col, pct_axis = TRUE)
+```
+
+<details><summary>Every country</summary>
+
+```{r}
+#| echo: false
+tbl(old$countries, first_width = 90)
+```
+
+</details>
+
+### Networks
+
+The 15 networks with the most old iDEP sessions. Hover for the full name,
+connections, days and versions.
+
+```{r}
+#| echo: false
+hbar(ch$old_networks, xlab = "Old iDEP app sessions", fill = old_col)
+```
+
+Every network that opened an old version. **Of those, also on 2.5.0** =
+connections that opened both.
+
+```{r}
+#| echo: false
+tbl(old$networks, first_width = 260)
+```
+
+### How people get to the old versions
+
+Share of each version's app sessions by where they came from.
+
+```{r}
+#| echo: false
+p <- ggplot(ch$old_src, aes(value, factor(label, levels = rev(levels(idep_s$version))), fill = group, text = text)) +
+  geom_col(width = 0.6, position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = src_cols) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Share of app sessions", y = NULL) + theme_report("x")
+ptly(p, 300, legend = "top")
+```
+
+<details><summary>All sources, by version</summary>
+
+```{r}
+#| echo: false
+tbl(old$sources, first_width = 110)
+```
+
+</details>
+
+### What they do: old versions vs iDEP 2.5.0
+
+Share of each version's sessions that uploaded a file, downloaded anything,
+and downloaded from each main tab. Downloads are compared because every
+version names them; the "reached a tab" signals of the Features tab only
+exist in iDEP 2.x.
+
+```{r}
+#| echo: false
+kable(feat$versions, format.args = list(big.mark = ","))
+```
+
 ## Returning
 
 Which universities and networks came back from the first log (`r lab1`) to
@@ -1053,15 +1301,7 @@ figures made for papers.
 kable(feat$plot_formats, format.args = list(big.mark = ","))
 ```
 
-### Old iDEP vs iDEP 2.5.0
-
-Share of each version's sessions that uploaded a file, downloaded anything,
-and downloaded from each main tab.
-
-```{r}
-#| echo: false
-kable(feat$versions, format.args = list(big.mark = ","))
-```
+The old iDEP versions are compared with iDEP 2.5.0 in the **Old iDEP** tab.
 
 ### By type of network
 
@@ -1184,19 +1424,38 @@ address down with it. Clients are only used for filtering, never reported.
 
 The strongest sign of a person is a **live app connection**: the app's
 websocket opened, which only happens when a real browser runs the app's
-JavaScript. Layers 2–4 never remove a client that had one.
+JavaScript. Layers 2–4 don't remove a client that had one, except for the
+two clear signs of a script marked below.
 
-1. **Self-identified bots:** the user agent says so (`bot`, `crawl`, `spider`,
-   `curl`, `python`, uptime monitors, AI fetchers like `ChatGPT-User`,
-   headless browsers, ...) or is empty.
+1. **Bots and non-browser software:** the user agent says so (`bot`, `crawl`,
+   `spider`, `curl`, `python`, uptime monitors, AI fetchers like
+   `ChatGPT-User`, headless browsers, ...), is empty, or isn't a browser at
+   all. A real browser's user agent starts with `Mozilla/5.0 (` and names the
+   browser with its version (`Chrome/158`, `Firefox/160`, `Safari/604`, ...)
+   or an app's built-in browser (WeChat, LINE, Instagram, ...). This removes
+   link previewers (`SuperhumanDesktop`), page-replay and monitoring services,
+   Apple's background fetchers (`com.apple.WebKit.Networking`), and a crawler
+   with a bare iPhone signature (`... (KHTML, like Gecko) Mobile/15E148`, no
+   browser name). That crawler came from about 2,800 connections in 59
+   countries, loaded pages around the clock with almost never a referrer, and
+   started thousands of apps that almost never went live.
 2. **Scanners:** every invalid request and scanner probe, plus everything else
    from clients that sent one.
 3. **Infrastructure:** private (internal) addresses, and SDSU traffic that is
    not app use (the health check, the Nessus security scanner, a fake
    "IE8 on Windows XP" monitor). SDSU lab members using the apps stay.
-4. **Behaves like a bot** (first matching reason): fetched `robots.txt`,
-   never loaded the page's own files, or sent more than 120 requests in one
-   minute. An old browser or a cloud network (Amazon, Google Cloud, ...) is
+4. **Behaves like a bot** (first matching reason):
+   - even with a live app connection: **more than 100 page loads in one
+     minute** (the busiest person in the logs loads about 30; a scripted
+     browser on a cloud machine loaded over 1,000), or **every app session
+     empty and under 2 minutes** (3 or more sessions, none loading any data,
+     upload or download)
+   - otherwise: fetched `robots.txt`, never loaded the page's own files, or
+     sent more than 120 requests in one minute.
+
+   Busy shared connections are not removed for their numbers alone: a class
+   behind one campus address opens dozens of app sessions at the same time.
+   An old browser or a cloud network (Amazon, Google Cloud, ...) is
    not enough on its own, because some people run the apps from Docker
    images or cloud machines.
 5. **App session never went live:** the container started but its websocket
@@ -1385,6 +1644,21 @@ same notes as in the Universities tab.
 #| echo: true
 ```
 
+### Count old iDEP use
+
+Tables for the **Old iDEP** tab. Each iDEP session gets its version
+(idep20, idep96, idep11 and idep210 by name, the rest as "Other old"), and
+each shared connection is sorted into old only, both, or iDEP 2.5.0 only.
+The two logs differ in length (about 10 and 16 days), so the trend between
+them is in app sessions per day.
+
+```{r}
+#| label: old-idep-code
+#| ref.label: old-idep
+#| eval: false
+#| echo: true
+```
+
 ### Cross-check with telemetry
 
 iDEP 2.5.0 also logs its own sessions (telemetry). The telemetry snapshot
@@ -1424,13 +1698,15 @@ Oct 24, so the newer log can't be checked yet; that needs a newer
 telemetry export.
 
 **Result:** the cleaned nginx line follows telemetry day by day
-(correlation 0.97), and telemetry (3,172 sessions) falls between nginx's
-two ways of counting: app containers (2,321) undercount because a page
-reload or Reset starts a new session in the same container, and live
-connections (4,168) overcount because automatic reconnects after network
-blips are included. Bot removal mostly cut traffic that wasn't in iDEP
-2.5.0 to begin with; the 15% it removed here is mostly app sessions that
-never went live.
+(correlation `r info$compare_stats[1, 2][[1]]`), and telemetry
+(`r num(sum(tel))` sessions) falls between nginx's two ways of counting:
+app containers (`r num(info$compare_stats[1, 3][[1]])`) undercount because a
+page reload or Reset starts a new session in the same container, and live
+connections (`r num(info$compare_stats[3, 3][[1]])`) overcount because
+automatic reconnects after network blips are included. Bot removal mostly
+cut traffic that wasn't in iDEP 2.5.0 to begin with; the
+`r percent(1 - info$compare_stats[1, 3][[1]] / info$compare_stats[2, 3][[1]], 1)`
+it removed here is mostly app sessions that never went live.
 
 ```{r}
 #| echo: false
