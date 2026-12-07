@@ -297,6 +297,27 @@ sources$dropoff <- landing_visits[, .(
   `Landing page visits`      = .N,
   `Led to an app session`    = sum(opened_app),
   `Share that opened an app` = pct(mean(opened_app))), keyby = .(Source = source)]
+
+# ChatGPT on its own (part of "AI assistant"), per log and in total. Its links
+# carry ?utm_source=chatgpt.com, so they count even when the referrer is hidden.
+gpt_s  <- sessions[grepl("chatgpt", source_detail, fixed = TRUE)]
+gpt_lv <- landing_visits[grepl("chatgpt", source_detail, fixed = TRUE)]
+gpt_lv[log_periods, on = .(time >= from, time <= to), log := as.character(i.log)]
+gpt_row <- function(s, lv, all_s) data.table(
+  `Landing page visits`       = nrow(lv),
+  `App sessions`              = nrow(s),
+  `Shared connections`        = uniqueN(s$ip_id),
+  `Share of all app sessions` = pct(nrow(s) / nrow(all_s)),
+  `iDEP 2.5.0`                = sum(s$app_group == "iDEP 2.5.0"),
+  `Old iDEP`                  = sum(s$app_group == "iDEP (old version)"),
+  ShinyGO                     = sum(s$app_group == "ShinyGO"))
+sources$chatgpt <- rbindlist(c(
+  lapply(seq_len(nrow(log_periods)), function(i) {
+    l <- as.character(log_periods$log[i])
+    cbind(Log = paste0(format(log_periods$from[i], "%b %d"), "–", format(log_periods$to[i], "%b %d")),
+          gpt_row(gpt_s[log == l], gpt_lv[log == l], sessions[log == l]))
+  }),
+  list(cbind(Log = "Both logs", gpt_row(gpt_s, gpt_lv, sessions)))))
 ```
 
 ```{r}
@@ -839,7 +860,9 @@ tiles(`App sessions` = num(n_sess),
   networks.
 - **People find the apps through search:** search engines
   `r percent(src_share["Search engine", share], 1)` of app sessions, AI assistants
-  `r percent(src_share["AI assistant", share], 0.1)`.
+  `r percent(src_share["AI assistant", share], 0.1)`, of which ChatGPT
+  `r num(nrow(gpt_s))` app sessions from `r num(uniqueN(gpt_s$ip_id))` shared
+  connections.
 - **iDEP 2.5.0:** `r feat$funnel$"Share of opened"[2]` of sessions upload a file
   and `r feat$funnel$"Share of opened"[4]` reach the DEG tab.
 - **Old iDEP versions** are still `r percent(old$share, 1)` of iDEP sessions,
@@ -971,6 +994,18 @@ course.
 ```{r}
 #| echo: false
 tbl(ch$sites, first_width = 200)
+```
+
+### ChatGPT referrals
+
+People who clicked a link in a ChatGPT answer. ChatGPT adds
+`?utm_source=chatgpt.com` to its links, so these visits count even when the
+browser hides the referrer. A **landing page visit** is a load of an app's
+front page; an **app session** is when the app itself opened.
+
+```{r}
+#| echo: false
+kable(sources$chatgpt, format.args = list(big.mark = ","))
 ```
 
 ### Local installs (Docker / scripts), by network
