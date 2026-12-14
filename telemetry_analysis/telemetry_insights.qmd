@@ -37,7 +37,7 @@ library(ggplot2)
 #| output: false
 
 # Path is relative to this .qmd file (telemetry_analysis/)
-db_path <- "data_sets/idep_telemetry_10_24_26.sqlite"
+db_path <- "data_sets/idep_telemetry_12_7_2026.sqlite"
 
 # Fallback for running chunks interactively from the workspace root
 if (!file.exists(db_path)) db_path <- file.path("telemetry_analysis", db_path)
