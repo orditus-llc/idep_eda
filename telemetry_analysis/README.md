@@ -10,7 +10,7 @@ An analysis of usage telemetry from [iDEP](https://bioinformatics.sdstate.edu/id
 The telemetry data isn't in this repository. To render the report, put the SQLite file at:
 
 ```
-telemetry_analysis/data_sets/idep_telemetry_10_24_26.sqlite
+telemetry_analysis/data_sets/idep_telemetry_12_7_2026.sqlite
 ```
 
 The file has one table, `event_log`, with columns `time`, `app_name`, `session`, `type` and `details` (JSON).

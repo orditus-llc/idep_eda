@@ -160,7 +160,9 @@ short_label <- function(x, n = 45) fifelse(nchar(x) > n, paste0(substr(x, 1, n -
 
 # Searchable, sortable table. Percent text ("22.9%") becomes a number so it
 # sorts correctly; whole numbers get thousands separators.
-tbl <- function(d, page = 10, first_width = 260) {
+# `filters`: columns that get a multi-select dropdown above the table, as
+# c(column = "label"); nothing picked = every row.
+tbl <- function(d, page = 10, first_width = 260, filters = NULL) {
   d <- as.data.frame(d, check.names = FALSE)
   cols <- list()
   for (nm in names(d)) {
@@ -174,12 +176,23 @@ tbl <- function(d, page = 10, first_width = 260) {
   }
   first <- names(d)[1]
   cols[[first]] <- colDef(minWidth = first_width, format = cols[[first]]$format)
-  reactable(d, columns = cols, searchable = ncol(d) > 0 && nrow(d) > page,
+  data <- d
+  if (length(filters)) {
+    # crosstalk links the dropdowns to the table (works in the static HTML)
+    data <- crosstalk::SharedData$new(d)
+    boxes <- lapply(names(filters), function(col)
+      div(style = "max-width: 420px;",
+          crosstalk::filter_select(paste0("f_", gsub("[^A-Za-z0-9]", "", col), "_", nrow(d)),
+                                   filters[[col]], data, as.formula(paste0("~`", col, "`")),
+                                   multiple = TRUE)))
+  }
+  tab <- reactable(data, columns = cols, searchable = ncol(d) > 0 && nrow(d) > page,
             sortable = TRUE, compact = TRUE, highlight = TRUE, wrap = TRUE,
             defaultPageSize = page, showPageInfo = nrow(d) > page,
             defaultColDef = colDef(minWidth = 78, headerStyle = list(fontWeight = 600, fontSize = "0.82rem",
                                                                      overflowWrap = "normal")),
             theme = reactableTheme(style = list(fontSize = "0.9rem")))
+  if (length(filters)) tagList(boxes, tab) else tab
 }
 
 # A row of headline numbers: tiles("App sessions" = "28,225", ...)
@@ -567,8 +580,7 @@ ret_table <- function(d) {
   setnames(out, gsub("first log", lab1, gsub("second log", lab2, names(out))))
   out
 }
-ret$universities <- ret_table(conn_ret[network_type == "University / research"])[, `Network type` := NULL]
-ret$networks     <- ret_table(conn_ret)
+ret$networks <- ret_table(conn_ret)   # filtered by network type in the report
 ```
 
 ```{r}
@@ -1264,26 +1276,14 @@ hbar(ch$ret_uni, xlab = "Connections that came back")
 
 ### Every network
 
-::: {.panel-tabset}
-
-#### Universities and research networks
-
-```{r}
-#| echo: false
-tbl(ret$universities, first_width = 300)
-```
-
-#### All networks
-
-A large internet provider has many customers, so its came-back count says
-little about any one place.
+Pick one or more network types to filter the table (none picked = every
+network). A large internet provider has many customers, so its came-back
+count says little about any one place.
 
 ```{r}
 #| echo: false
-tbl(ret$networks, first_width = 300)
+tbl(ret$networks, first_width = 300, filters = c(`Network type` = "Network type"))
 ```
-
-:::
 
 ## Features
 

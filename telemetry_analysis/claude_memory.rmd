@@ -13,7 +13,9 @@
   - **Never commit the data or the rendered HTML.** `.gitignore` at the repo root ignores `*.sqlite*`, `*.html`, `.vdoc.*` and `.claude/settings.local.json`. The repo is public, so check `git status` before every commit. A `README.md` explains where to put the data.
   - The `db_path` fallback (`telemetry_analysis/` in front) works when the VS Code workspace is the repo root (`GitHub/idep_eda`). It doesn't work from `VS_Code_R_Files`.
   - Analysis document: `telemetry_analysis/telemetry_insights.qmd`
-  - Data (current): `telemetry_analysis/data_sets/idep_telemetry_10_24_26.sqlite`. The older `idep_telemetry_9_7_26.sqlite` (Aug 29 – Sep 7) is still in the folder; the new file covers the same start date, so it replaces it rather than adding to it.
+  - Data (current, since 2026-12-09): `telemetry_analysis/data_sets/idep_telemetry_12_7_2026.sqlite` (Aug 29 – Mon Dec 7, about 100 days, 981,160 rows, 29,067 sessions). **Checked 2026-12-16: it's a strict superset of `idep_telemetry_10_24_26.sqlite`** (every Oct 24 row is identical in it; it only adds Oct 25 – Dec 7). Same schema and keys; no new event types; only new IDs are one download (`marker_plot_7`), three rare inputs and link `install-windows`. Each new file so far replaces the last rather than adding to it.
+  - **The new range crosses the end of daylight saving (Nov 1).** Times before are CDT, after CST; the code uses `America/Chicago`, so hours are local clock time throughout.
+  - The data-section numbers below are still for the Oct 24 file; the rendered report is the source for current numbers.
 - **Goal:** understand how people use iDEP (a Shiny app, version 2.5.0): when they use it, how long sessions last, where errors and crashes happen, and which features are used.
 - **Checking work:** render to the scratchpad with `quarto.exe render telemetry_insights.qmd --output-dir <scratchpad>\render` from PowerShell (so Thomas's HTML isn't overwritten), then pull the `<li>` findings and tables out of the HTML to check them. Exploration scripts go in the session scratchpad. They `knitr::purl()` the .qmd and source the result, wrapped in `capture.output()`, because the `asis` chunk prints a lot of HTML. Send their output to a file with `sink()`; PowerShell output filters easily drop table rows. Don't call `dev.off()` there; it fails when no device is open.
 
@@ -48,7 +50,7 @@
 - **There are 16,136 sessions.**
 - Every session that loads data loads it exactly once (10,522 `data_loaded` events in 10,522 distinct sessions, checked on the raw data). Loading new data probably starts a new session.
 - 1,731 sessions in the raw data have at least one error.
-- No daylight-saving change falls inside the range (CDT ends Nov 1), so all times are CDT.
+- No daylight-saving change falls inside the Oct 24 range (CDT ends Nov 1). The Dec 7 file does cross it; see "Background".
 
 ### How `details` is structured
 - **The keys depend on the event `type`.**
@@ -194,6 +196,7 @@
 - **Be clear about which errors we know and which we're guessing at** (Thomas, 2026-11-04). Keep every error, but mark non-fatal errors with only the generic message as "Non-fatal, generic message": they still count as non-fatal, and for them the step is a guess, not a known cause. No date cutoff.
 - **Error tables:** use **incidents** as the main count and **sessions** as a second column.
 - **Write everything legibly:** never cut off messages, replace underscores with readable labels, and always show which sub-panel was opened when switching panels caused an error.
+- **Browser-tab icon** (2026-12-16, Thomas chose a simple chart icon): an inline SVG data URI (blue `#2a78d6` rounded square, three white bars) in the YAML's `include-in-header`, so it needs no separate file.
 - Page width: set with `grid: body-width` in the YAML (currently 1400px). Thomas sets it himself.
 - **Leave out sessions with no activity** everywhere, and report them as a count. **An empty visit** (a tab clicked through) is one lasting 5 s or less. **Usage analysis** uses only sessions that loaded data.
 - **Time on a tab** counts each pause between events as at most 10 minutes, and ends at the last real event, not logout.
@@ -348,6 +351,9 @@ Changing `db_path` updates every inline number, but these hand-written parts mus
 - Q5 intro and code: "the Stats tab's downloads have IDs that start with `deg-`"; the hand-sorted IDs in `downloads` (`pathway-download_kegg` and `network-dl_module_plot` as PNG; `deg-dl_deg_code` and `pre_process-rds` as R code or session). A new download ID with no format suffix falls into "Data table" by default, so check new IDs. Bullet "Figures are mostly PNG".
 - Q2 intro: why `deg-select_model_comprions` is left out (only true while it still re-fires on redraw).
 - Then render to the scratchpad and scan every error subtab for broken tables (new symbols in messages).
+- Counts that pass 1,000 need `num()` in inline R (`n_incidents()` returns a formatted string since 2026-12-16).
+- Demo bullet and Summary "Crashes come from uploaded files": show demo crashes as a count (`demo_crash_steps` in `findings-demo`), since `share()` rounds 3 of 947 to "0%". Check the demo crashes still aren't at upload.
+- Data Wrangling "Later changes, mostly on Prep" (Scatter x/y): only just true in the Dec 7 data (Prep 2,557 vs. Data 2,348 user-action events; Scatter x alone is mostly on Data).
 
 ## Session log
 - **2026-10-21 to 10-23:** built the report (tabs, time of day, session length, errors by tab and step, usage, never past Data, success).
@@ -390,6 +396,8 @@ Changing `db_path` updates every inline number, but these hand-written parts mus
   - Findings: 20,268 downloads; DEG has the most downloads (5,592), Stats the most sessions (1,514). Data tables 44% of downloads, figures 42%, reports 13%. Figures 69% PNG, 20% PDF, 11% SVG. 16 of 99 items downloaded in fewer than 10 sessions.
   - **Q2 done, kept very simple (Thomas's choice):** chunk `features-used` builds `features` from `feature_used` user actions in analysis sessions, without `deg-select_model_comprions`. That leaves 24 features. Two kables: top 10 and bottom 10 (Feature | ID | Tab | Sessions | % of analysis sessions | Uses). No bullets. Panels opened (77 tab/panel pairs) and help-panel use were offered but not used. Labels like "Ht brush" and "SelectShape" are stiff; the ID column covers it.
   - Raised, not checked: "Scatter x" is mostly logged on **Data** (731 sessions) even after the 3-second rule. Some of it may still be automatic.
+
+- **2026-12-16:** checked the report against `idep_telemetry_12_7_2026.sqlite` (Thomas had switched `db_path` and rendered on Dec 9). Ran every item in the checklist above; all hand-written sentences still hold (crash burst median 17, 75% 19; `ensembl_ID` still only Sep 1–5, 93 days since; generic messages still end Sep 6; Data → Prep is now the top successful path, but the bullet's wording still fits). Fixed: missing thousands separators in `n_incidents()` bullets ("974 of 1117"), and "0% of demo sessions crashed" (3 of 947 crashed, all on Prep after changing the min-samples filter, "all samples have 0 counts"). Crash/error rates after Oct 24 match the earlier period. Key new counts: 6,116 idle, 22,951 active, 19,093 analysis, 7,608 successful, 21,355 since Sep 6. Thomas's `telemetry_insights.html` was re-rendered with these fixes the same day.
 
 ## Questions to answer (from Thomas, 2026-10-23)
 Take them one at a time, and discuss the approach with Thomas before coding. The subtab for each is in "What the .qmd does now".

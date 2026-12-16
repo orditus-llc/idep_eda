@@ -4,6 +4,10 @@ author: "Thomas Shields"
 format:
   html:
     embed-resources: true
+    # Browser-tab icon: a small bar chart in the report's blue, built into the page
+    include-in-header:
+      text: |
+        <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232a78d6'/%3E%3Crect x='7' y='16' width='4' height='9' rx='1' fill='white'/%3E%3Crect x='14' y='10' width='4' height='15' rx='1' fill='white'/%3E%3Crect x='21' y='6' width='4' height='19' rx='1' fill='white'/%3E%3C/svg%3E">
     grid:
       body-width: 1400px
 ---
@@ -689,13 +693,14 @@ cat(":::\n")
 #| include: false
 
 # Incidents on a tab, optionally only fatal ones or only those whose
-# message or step contains some text
+# message or step contains some text. Returns the count formatted for
+# the bullets (e.g. "1,117").
 n_incidents <- function(t, fatal_only = FALSE, msg = NULL, after = NULL) {
   d <- filter(error_incidents, tab == t)
   if (fatal_only)      d <- filter(d, fatal == "Fatal")
   if (!is.null(msg))   d <- filter(d, grepl(msg, message, fixed = TRUE))
   if (!is.null(after)) d <- filter(d, grepl(after, step, fixed = TRUE))
-  nrow(d)
+  num(nrow(d))
 }
 
 nonfatal_incidents <- filter(error_incidents, fatal == "Non-fatal")
@@ -1625,13 +1630,19 @@ report_pct <- \(s) pct(report_share$pct[report_share$data_source == s])
 data_half <- \(s) 100 * flow_source$share[flow_source$data_source == s &
                                           flow_source$tab == "Data" &
                                           abs(flow_source$p - 0.505) < 0.001]
+
+# Where demo sessions crashed (rare, so the bullet names the step)
+demo_crash_steps <- error_incidents |>
+  filter(session %in% demo$session, fatal == "Fatal") |>
+  distinct(session, .keep_all = TRUE) |>
+  count(step, sort = TRUE)
 ```
 
 - `r num(nrow(demo))` sessions (`r pct(100 * nrow(demo) / length(loaded_sessions))` of analysis sessions) used the demo data, so the demo numbers are less certain.
 - Demo users download much less: `r share(demo$downloads > 0)` downloaded anything, compared with `r share(own$downloads > 0)` of own-data users, and they average `r sprintf("%.1f", mean(demo$downloads))` downloads per session against `r sprintf("%.1f", mean(own$downloads))`.
 - They download different things. `r report_pct("Demo data")` of demo users' downloads are reports, compared with `r report_pct("Own data")` for own-data users, who mostly take data tables like significant genes and fold changes. Demo users are looking at what iDEP produces; own-data users are taking results away.
 - Demo users go less far: `r share(!demo$past_data)` never get past Data, compared with `r share(!own$past_data)`. Halfway through a session, `r pct(data_half("Demo data"))` of demo sessions are still on Data, compared with `r pct(data_half("Own data"))`. Those that go on follow roughly the same route, with relatively more time on Prep, Cluster and PCA and less on Stats.
-- `r share(demo$crashed)` of demo sessions crashed, compared with `r share(own$crashed)` of own-data sessions. The demo files are known to work, so this fits with crashes coming from uploaded files.
+- `r num(sum(demo$crashed))` of the `r num(nrow(demo))` demo sessions crashed (`r pct(100 * mean(demo$crashed), 1)`), compared with `r pct(100 * mean(own$crashed), 1)` of own-data sessions. `r if (nrow(demo_crash_steps) > 0) paste0('The demo crashes most often came after "', demo_crash_steps$step[1], '", not at upload. ')`The demo files are known to work, so this fits with crashes coming from uploaded files.
 
 ### Where iDEP falls short
 
@@ -1942,7 +1953,7 @@ stats_gap <- filter(tab_gap, tab == "Stats")
 - **Who uses iDEP.** `r num(n_sessions_all)` sessions over about `r n_days` days. `r pct(100 * length(idle_sessions) / n_sessions_all)` did nothing, and `r pct(100 * length(loaded_sessions) / n_sessions_all)` loaded data (analysis sessions). Use peaks overnight in US Central time: `r pct(overnight)` of active sessions fall between 8 p.m. and 5 a.m. (*Time of day*, *How users use iDEP*)
 - **Success.** `r pct(100 * nrow(successful) / length(loaded_sessions))` of analysis sessions download at least one result. Successful sessions get to the comparison results: `r pct(stats_gap$Successful)` of them used Stats, compared with `r pct(stats_gap$"No download")` of analysis sessions with no download. (*How users use iDEP*)
 - **Where users stop.** `r pct(only_data)` of analysis sessions never get past Data, and half of those leave within `r mins(median(stuck$after_load))` of loading their data. `r share(stuck$groups == "1")` of them have only one sample group, so there's nothing to compare. (*How users use iDEP*)
-- **Crashes come from uploaded files.** Since `r day_label(last_generic)`, `r num(upload_crashes)` of the `r num(n_distinct(recent_fatal$session))` sessions that crashed did so right after a file upload, and `r share(demo$crashed)` of demo sessions crashed. (*Where iDEP falls short*, *Own data vs. demo*)
+- **Crashes come from uploaded files.** Since `r day_label(last_generic)`, `r num(upload_crashes)` of the `r num(n_distinct(recent_fatal$session))` sessions that crashed did so right after a file upload, and only `r num(sum(demo$crashed))` of the `r num(nrow(demo))` demo sessions crashed (`r pct(100 * mean(demo$crashed), 1)`). (*Where iDEP falls short*, *Own data vs. demo*)
 - **A few bugs cause most errors.** `r pct(100 * recent_error_sessions / length(recent_sessions))` of sessions since `r day_label(last_generic)` hit an error, and the 10 most common problems account for `r pct(100 * top10_sessions / recent_error_sessions)` of them. The biggest are `r knitr::combine_words(paste0('"', esc(top3_problems$problem), '" on ', top3_problems$main_tab, " (", num(top3_problems$sessions), " sessions)"))`. (*Where iDEP falls short*)
 - **Two Stats defaults may be wrong.** `r pct(fdr$pct)` of analysis sessions that used Stats changed the FDR cutoff from `r fdr$default_lbl` (most often to `r fdr$value`), and `r pct(fc$pct)` changed the minimum fold-change from `r fc$default_lbl` (most often to `r fc$value`). (*Where iDEP falls short*)
 - **Demo users look; own-data users take results away.** `r share(demo$downloads > 0)` of demo sessions downloaded anything, compared with `r share(own$downloads > 0)` of own-data sessions, and `r report_pct("Demo data")` of demo users' downloads are reports, compared with `r report_pct("Own data")` for own-data users. (*Own data vs. demo*)
