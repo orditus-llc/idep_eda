@@ -626,6 +626,30 @@ Each table lists the step a user took just before the error and the message it p
 
 **Counts for non-fatal error messages only cover errors after `r day_label(last_generic)`.** Before then, non-fatal errors appear only as generic-message rows, and some of them were probably the same errors listed with a real message. Fatal error messages, and the steps before every error, cover the whole period from `r day_label(min(events$time))`.
 
+Use the buttons above the tables to show all errors, only fatal ones or only non-fatal ones (non-fatal includes the generic-message errors). The choice applies to every tab.
+
+```{=html}
+<style>
+/* Error-type filter: only the chosen version of each table is shown */
+.err-filter:not(.err-show) { display: none; }
+.err-filter-buttons { margin: 0.25rem 0 1rem; }
+</style>
+<script>
+// Error-type filter buttons: show the matching version of every tab's table
+document.addEventListener("click", function (e) {
+  const btn = e.target.closest(".err-filter-buttons button");
+  if (!btn) return;
+  document.querySelectorAll(".err-filter-buttons button").forEach(function (b) {
+    b.classList.toggle("active", b === btn);
+    b.setAttribute("aria-pressed", b === btn);
+  });
+  document.querySelectorAll(".err-filter").forEach(function (d) {
+    d.classList.toggle("err-show", d.dataset.filter === btn.dataset.show);
+  });
+});
+</script>
+```
+
 ```{r}
 #| label: errors-by-step
 #| code-fold: true
@@ -646,27 +670,53 @@ step_table <- function(rows) {
   gsub("$", "&#36;", gsub("`", "&#96;", table_html, fixed = TRUE), fixed = TRUE)
 }
 
+# The error-type filter: each tab's table is built three times (all, fatal,
+# non-fatal), each with its own top 10, and the buttons show one version.
+# Non-fatal includes the generic-message errors.
+err_filters <- c(all = "All errors", fatal = "Fatal", nonfatal = "Non-fatal")
+keep_types <- list(all      = c("Fatal", "Non-fatal", "Non-fatal, generic message"),
+                   fatal    = "Fatal",
+                   nonfatal = c("Non-fatal", "Non-fatal, generic message"))
+
+# The count line above a table, e.g. "12 fatal incidents in 11 sessions."
+count_line <- function(inc, f) {
+  if (nrow(inc) == 0) {
+    return(c(all = "No errors on this tab.", fatal = "No fatal errors on this tab.",
+             nonfatal = "No non-fatal errors on this tab.")[[f]])
+  }
+  n_inc  <- nrow(inc)
+  n_sess <- n_distinct(inc$session)
+  n_gen  <- sum(inc$error_type == "Non-fatal, generic message")
+  kind   <- c(all = "", fatal = "fatal ", nonfatal = "non-fatal ")[[f]]
+  incs   <- paste0(num(n_inc), " ", kind, if (n_inc == 1) "incident" else "incidents")
+  sess   <- paste(num(n_sess), if (n_sess == 1) "session" else "sessions")
+  switch(f,
+    all      = sprintf("%s (%s fatal, %s non-fatal, of which %s with a generic message) in %s.",
+                       incs, num(sum(inc$fatal == "Fatal")), num(sum(inc$fatal == "Non-fatal")),
+                       num(n_gen), sess),
+    fatal    = sprintf("%s in %s.", incs, sess),
+    nonfatal = sprintf("%s (%s with a generic message) in %s.", incs, num(n_gen), sess))
+}
+
+# The buttons, right above the tabs
+cat('<div class="btn-group btn-group-sm err-filter-buttons" role="group" aria-label="Error type">',
+    paste0('<button type="button" class="btn btn-outline-primary', c(" active", "", ""),
+           '" aria-pressed="', c("true", "false", "false"), '" data-show="', names(err_filters),
+           '">', err_filters, '</button>', collapse = ""),
+    "</div>\n\n", sep = "")
+
 cat("::: {.panel-tabset}\n\n")
 
 for (t in tabs) {
-  steps <- error_incidents |>
-    filter(tab == t) |>
+  tab_incidents <- filter(error_incidents, tab == t)
+  steps <- tab_incidents |>
     mutate(message = if_else(error_type == "Non-fatal, generic message",
                              "Unknown (only Shiny's generic message was logged)", message)) |>
     group_by(step, error_type, message) |>
     summarise(incidents = n(), sessions = n_distinct(session), .groups = "drop") |>
     arrange(desc(incidents), desc(sessions))
 
-  tab_incidents <- filter(error_incidents, tab == t)
   cat("##### ", t, "\n\n", sep = "")
-  n_inc  <- nrow(tab_incidents)
-  n_sess <- n_distinct(tab_incidents$session)
-  cat(sprintf("%d %s (%d fatal, %d non-fatal, of which %d with a generic message) in %d %s.\n\n",
-              n_inc, if (n_inc == 1) "incident" else "incidents",
-              sum(tab_incidents$fatal == "Fatal"),
-              sum(tab_incidents$fatal == "Non-fatal"),
-              sum(tab_incidents$error_type == "Non-fatal, generic message"),
-              n_sess, if (n_sess == 1) "session" else "sessions"))
 
   # Stats and DEG share one module in iDEP, so Stats controls are labelled DEG
   if (t == "Stats") {
@@ -676,12 +726,19 @@ for (t in tabs) {
         "button on Stats.\n\n")
   }
 
-  # The ten most common rows are shown; the rest, mostly one-off
-  # messages, are in a collapsed section below
-  cat(step_table(head(steps, 10)), "\n\n", sep = "")
-  if (nrow(steps) > 10) {
-    cat("<details><summary>Show the other ", nrow(steps) - 10, " rows</summary>\n\n",
-        step_table(tail(steps, -10)), "\n\n</details>\n\n", sep = "")
+  for (f in names(err_filters)) {
+    rows <- filter(steps, error_type %in% keep_types[[f]])
+    cat("::: {.err-filter", if (f == "all") " .err-show", ' data-filter="', f, '"}\n\n', sep = "")
+    cat(count_line(filter(tab_incidents, error_type %in% keep_types[[f]]), f), "\n\n")
+
+    # The ten most common rows are shown; the rest, mostly one-off
+    # messages, are in a collapsed section below
+    if (nrow(rows) > 0) cat(step_table(head(rows, 10)), "\n\n", sep = "")
+    if (nrow(rows) > 10) {
+      cat("<details><summary>Show the other ", nrow(rows) - 10, " rows</summary>\n\n",
+          step_table(tail(rows, -10)), "\n\n</details>\n\n", sep = "")
+    }
+    cat(":::\n\n")
   }
 }
 

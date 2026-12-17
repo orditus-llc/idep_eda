@@ -15,8 +15,15 @@
 #              `minutes`, `day`, flags uploaded / loaded_data / demo_data /
 #              reached_preprocess / reached_deg / reached_pathway / downloaded /
 #              had_error / crashed,
+#              `demo_id` (which demo data set, if a demo was loaded),
+#              `species` (iDEP's species ID, the last one selected),
+#              `last_tab` (the last tab switched to), `deg_enrichment` (used
+#              the enrichment part of the DEG tab)
 #              and `browser` (e.g. "Chrome 151")
 #   downloads: `session`, `time`, `day`, `name` (the app's download ID)
+#   tabs:      `session`, `tab`: every tab a session switched to (one row each)
+#   crashes:   `session`, `time`, `message`, `tab`: the first fatal error of
+#              each session that crashed, and the tab it happened on
 #   source:    the telemetry file's name
 #
 # Packages: data.table, DBI, RSQLite
@@ -74,8 +81,13 @@ tele <- as.data.table(dbGetQuery(con, "
          MAX(type = 'input' AND json_extract(details, '$.id[0]') = 'navbar'
              AND json_extract(details, '$.value[0]') = 'Pathway') AS reached_pathway,
          MAX(type = 'download') AS downloaded,
+         MAX((type = 'input' AND json_extract(details, '$.id[0]') LIKE 'deg-%enrich%') OR
+             (type = 'feature_used' AND json_extract(details, '$.feature_id[0]') LIKE 'deg-%enrich%'))
+           AS deg_enrichment,
          MAX(type = 'error' AND json_extract(details, '$.fatal[0]') = 'FALSE') AS had_error,
          MAX(type = 'error' AND json_extract(details, '$.fatal[0]') = 'TRUE') AS crashed,
+         MAX(CASE WHEN type = 'data_loaded'
+                  THEN CAST(json_extract(details, '$.demo_id[0]') AS TEXT) END) AS demo_id,
          MAX(CASE WHEN type = 'browser' THEN json_extract(details, '$.value[0]') END) AS browser
   FROM event_log GROUP BY session"))
 
@@ -83,10 +95,39 @@ tele <- as.data.table(dbGetQuery(con, "
 downloads <- as.data.table(dbGetQuery(con, "
   SELECT session, time, json_extract(details, '$.id[0]') AS name
   FROM event_log WHERE type = 'download'"))
+
+# Every tab switch, and every species selected (both in time order)
+nav <- as.data.table(dbGetQuery(con, "
+  SELECT session, time, CAST(json_extract(details, '$.value[0]') AS TEXT) AS tab
+  FROM event_log
+  WHERE type = 'input' AND json_extract(details, '$.id[0]') = 'navbar'
+  ORDER BY session, time"))
+species <- as.data.table(dbGetQuery(con, "
+  SELECT session, CAST(json_extract(details, '$.species_id[0]') AS TEXT) AS species
+  FROM event_log WHERE type = 'species_selected'
+  ORDER BY session, time"))
+# The first fatal error (crash) of each session that crashed
+crashes <- as.data.table(dbGetQuery(con, "
+  SELECT session, MIN(time) AS time,
+         CAST(json_extract(details, '$.message[0]') AS TEXT) AS message
+  FROM event_log
+  WHERE type = 'error' AND json_extract(details, '$.fatal[0]') = 'TRUE'
+  GROUP BY session"))
 dbDisconnect(con)
 
+# The tab a session was on when it crashed: its last switch before the
+# crash, or Data if it hadn't switched yet
+crashes <- nav[crashes, on = .(session, time), roll = Inf,
+               .(session, time, message = i.message, tab = fcoalesce(x.tab, "Data"))]
+crashes[, message := trimws(gsub("[[:space:][:cntrl:]]+", " ", message))]
+crashes[, time := as.POSIXct(time, origin = "1970-01-01", tz = "UTC")]
+
+tabs <- unique(nav[, .(session, tab)])
+tele[nav[, .(last_tab = tab[.N]), by = session], on = "session", last_tab := i.last_tab]
+tele[species[, .(species = species[.N]), by = session], on = "session", species := i.species]
+
 flags <- c("uploaded", "loaded_data", "demo_data", "reached_preprocess", "reached_deg",
-           "reached_pathway", "downloaded", "had_error", "crashed")
+           "reached_pathway", "downloaded", "deg_enrichment", "had_error", "crashed")
 tele[, (flags) := lapply(.SD, as.logical), .SDcols = flags]
 tele[, `:=`(start = as.POSIXct(start, origin = "1970-01-01", tz = "UTC"),
             end   = as.POSIXct(end,   origin = "1970-01-01", tz = "UTC"))]
@@ -95,7 +136,8 @@ tele[, day := as.Date(start)]
 downloads[, time := as.POSIXct(time, origin = "1970-01-01", tz = "UTC")]
 downloads[, day := as.Date(time)]
 
-out <- list(sessions = tele, downloads = downloads, source = basename(telemetry_db))
+out <- list(sessions = tele, downloads = downloads, tabs = tabs, crashes = crashes,
+            source = basename(telemetry_db))
 saveRDS(out, out_path)
 message(sprintf("Saved %s: %s telemetry sessions and %s downloads, %s to %s",
                 basename(out_path), format(nrow(tele), big.mark = ","),

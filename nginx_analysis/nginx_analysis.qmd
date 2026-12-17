@@ -69,6 +69,8 @@ tele_rds <- readRDS(newest_file(data_dir, r'(^telemetry_sessions_.*\.rds$)'))
 # (copy() makes the tables read from .rds ready for data.table joins)
 tele     <- copy(tele_rds$sessions)       # one row per iDEP 2.5.0 telemetry session
 tele_dl  <- copy(tele_rds$downloads)      # every download in telemetry
+tele_tabs <- copy(tele_rds$tabs)          # every tab each telemetry session opened
+tele_crashes <- copy(tele_rds$crashes)    # each crashed session's first fatal error
 
 requests    <- clean$requests             # every request; people = is.na(removed_by)
 human       <- requests[is.na(removed_by)]
@@ -672,10 +674,10 @@ tc <- list()
 src_cols2 <- c(nginx = "#257de0", Telemetry = "#f47230")
 
 # nginx and telemetry side by side, one pair of bars per label (first on top)
-pair_bars <- function(d, xlab, pct_axis = TRUE, lv = unique(d$label), height = NULL) {
+pair_bars <- function(d, xlab, pct_axis = TRUE, lv = unique(d$label), height = NULL, cols = src_cols2) {
   p <- ggplot(d, aes(value, factor(label, levels = rev(lv)), fill = group, text = text)) +
     geom_col(width = 0.75, position = position_dodge2(reverse = TRUE, preserve = "single")) +
-    scale_fill_manual(values = src_cols2) +
+    scale_fill_manual(values = cols) +
     scale_x_continuous(labels = if (pct_axis) percent else comma, expand = expansion(mult = c(0, 0.05))) +
     labs(x = xlab, y = NULL) + theme_report("x")
   ptly(p, height %||% (40 * length(lv) + 110), legend = "top")
@@ -906,6 +908,616 @@ lk$linked_vs_not <- depth(tl_all, "Linked")
 lk$per_container <- tlink[, .N, by = container][, .(`App sessions` = .N),
   keyby = .(`Telemetry sessions in it` = fifelse(N >= 5, "5 or more", as.character(N)))]
 lk$per_container[, Share := pct(`App sessions` / sum(`App sessions`))]
+```
+
+```{r}
+#| label: telemetry-gaps
+#| include: false
+
+# ---- Downloads nginx sees that telemetry doesn't ----
+# Each nginx download request (iDEP 2.5.0, kept by the bot filter, on the
+# compared days) is matched to the closest telemetry download event with
+# the same name. Telemetry logs the click, nginx the finished download, so
+# a slow report can put them tens of seconds apart.
+tg <- list()
+tg_window <- 60   # seconds: a download counts as logged by telemetry within this
+dl_name <- function(path) sub("\\?.*$", "", sub("^.*/download/", "", path))
+tg_dl <- human[app_group == "iDEP 2.5.0" & grepl("/session/[^/]+/download/", path) &
+               as.Date(time) %in% check_days$day,
+               .(container, time, status, name = dl_name(path))]
+tg_dl[, `:=`(id = .I, lo = time - 3600, hi = time + 3600)]
+near <- tele_dl[tg_dl, on = .(name, time >= lo, time <= hi), nomatch = NULL,
+                .(id = i.id, gap = abs(as.numeric(difftime(x.time, i.time, units = "secs"))))
+                ][, .(gap = min(gap)), by = id]
+tg_dl[near, on = "id", gap := i.gap]
+tg_dl[, logged := !is.na(gap) & gap <= tg_window]
+
+# Share logged by time window
+wins <- c(3, 10, 60, 300)
+tg$windows <- data.table(
+  `Telemetry event with the same name within` = paste(wins, "seconds"),
+  `Share of nginx downloads` = sapply(wins, function(w) pct(mean(!is.na(tg_dl$gap) & tg_dl$gap <= w))))
+
+# Failed requests, and the same file asked for again within 10 seconds
+tg_dl[, outcome := fcase(status == 200, "Succeeded", status == 500, "Server error (download crashed)",
+                         default = "Other failure (not found, cancelled, ...)")]
+setorder(tg_dl, container, name, time)
+tg_dl[, again := container == shift(container) & name == shift(name) &
+                 as.numeric(difftime(time, shift(time), units = "secs")) <= 10]
+tg_dl[is.na(again), again := FALSE]
+tg$requests <- rbind(
+  tg_dl[, .(Requests = .N, `Logged by telemetry` = pct(mean(logged))), by = .(`nginx request` = outcome)],
+  tg_dl[status == 200 & again, .(`nginx request` = "Of these, a repeat within 10 seconds",
+                                 Requests = .N, `Logged by telemetry` = pct(mean(logged)))])
+tg$requests <- tg$requests[order(match(`nginx request`, c("Succeeded", "Of these, a repeat within 10 seconds",
+                                                          "Server error (download crashed)",
+                                                          "Other failure (not found, cancelled, ...)")))]
+
+# Successful, first requests: per app session, how many did telemetry log?
+tg_ok <- tg_dl[status == 200 & !again]
+tg$ok_logged <- mean(tg_ok$logged)
+group_levels <- c("Every download logged", "Some logged", "No download logged")
+per <- tg_ok[, .(n = .N, share = mean(logged)), by = container]
+per[, group := factor(fcase(share == 1, group_levels[1], share == 0, group_levels[3],
+                            default = group_levels[2]), levels = group_levels)]
+per[, linked := container %chin% link$container]   # from telemetry-link
+tg$sessions <- per[, .(`App sessions` = .N, `Their downloads` = sum(n),
+                       `Linked to a telemetry session` = pct(mean(linked))),
+                   keyby = .(`Downloads telemetry logged` = group)]
+tg$sessions[, `Share of downloads` := pct(`Their downloads` / sum(`Their downloads`))]
+setcolorder(tg$sessions, c("Downloads telemetry logged", "App sessions", "Their downloads", "Share of downloads"))
+tg$none_share     <- per[, mean(group == group_levels[3])]
+tg$none_n         <- per[group == group_levels[3], .N]
+tg$missed_in_none <- tg_ok[logged == FALSE, mean(container %chin% per[group == group_levels[3], container])]
+
+# The same by kind of file
+tg_ok[, kind := fcase(grepl("(png|pdf|svg)$", name), "figures", grepl("report", name), "reports",
+                      default = "data tables and other files")]
+tg$kinds <- tg_ok[, .(logged = mean(logged)), by = kind]
+
+# The other way round: telemetry downloads with an nginx request close by
+td <- tele_dl[day %in% check_days$day]
+td[, `:=`(tid = .I, lo = time - tg_window, hi = time + tg_window)]
+nreq <- requests[app == "idep250" & grepl("/session/[^/]+/download/", path), .(time, name = dl_name(path))]
+tg$reverse <- mean(td$tid %in% nreq[td, on = .(name, time >= lo, time <= hi), nomatch = NULL, i.tid])
+```
+
+```{r}
+#| label: deep-uk
+#| include: false
+
+# ---- Deep dive: why UK sessions use demo data so often ----
+# Linked telemetry sessions that loaded data (from telemetry-link), with
+# the day in UK time
+dd <- list()
+dd_s <- copy(tlink)[loaded_data == TRUE]
+dd_s[, uk := country == "GB"]
+dd_s[, uk_day := as.Date(start, tz = "Europe/London")]
+uk <- dd_s[uk == TRUE]
+
+# The day and network with the most UK demo sessions: the class
+peak <- uk[demo_data == TRUE, .N, by = .(uk_day, asn_org)][order(-N)][1]
+uk[, class := demo_data & uk_day == peak$uk_day & asn_org == peak$asn_org]
+cls <- uk[class == TRUE]
+cls_hours <- as.integer(format(cls$start, "%H", tz = "Europe/London"))
+busy_hour <- as.integer(names(which.max(table(cls_hours))))
+cls_set <- cls[, .N, by = demo_id][order(-N)][1]
+
+dd$uk <- list(
+  n_data      = nrow(uk),
+  n_demo      = sum(uk$demo_data),
+  share_demo  = mean(uk$demo_data),
+  all_demo    = dd_s[uk == FALSE, mean(demo_data)],
+  n_class     = nrow(cls),
+  class_day   = format(peak$uk_day, "%A, %B %d"),
+  class_net   = sub(" \\(.*", "", net_name(peak$asn_org)),
+  first       = format(min(cls$start), "%H:%M", tz = "Europe/London"),
+  last        = format(max(cls$start), "%H:%M", tz = "Europe/London"),
+  busy_hour   = busy_hour,
+  busy_n      = sum(cls_hours == busy_hour),
+  conns       = uniqueN(cls$ip_id),
+  top3        = sum(head(cls[, .N, by = ip_id][order(-N)]$N, 3)),
+  set         = cls_set$demo_id,
+  set_share   = cls_set$N / nrow(cls),
+  set_else    = dd_s[uk == FALSE & demo_data == TRUE, mean(demo_id %chin% cls_set$demo_id)],
+  top_else    = dd_s[uk == FALSE & demo_data == TRUE, .N, by = demo_id][order(-N)][1]$demo_id,
+  n_rest      = uk[class == FALSE, .N],
+  n_rest_demo = uk[class == FALSE, sum(demo_data)])
+dd$uk$share_rest <- dd$uk$n_rest_demo / dd$uk$n_rest
+
+# UK sessions with data per day, demo vs own data
+uk[, data := factor(fifelse(demo_data, "Demo data", "Own data"), levels = c("Own data", "Demo data"))]
+dd$ch_uk_days <- uk[, .N, by = .(uk_day, data)]
+dd$ch_uk_days[, text := paste0(format(uk_day, "%a %b %d"), "<br>", data, ": ", N, " sessions")]
+# The class's day, by hour (UK time)
+dd$ch_uk_hours <- uk[uk_day == peak$uk_day, .N,
+                     by = .(hour = as.integer(format(start, "%H", tz = "Europe/London")), data)]
+dd$ch_uk_hours[, text := paste0(sprintf("%02d:00–%02d:59", hour, hour), " UK time<br>", data, ": ", N, " sessions")]
+
+# Which demo data sets, UK vs elsewhere
+sets <- dd_s[demo_data == TRUE, .N, by = .(set = demo_id, where = fifelse(uk, "UK", "Elsewhere"))]
+sets[, share := N / sum(N), by = where]
+sets <- dcast(sets, set ~ where, value.var = c("N", "share"), fill = 0)
+dd$uk_sets <- sets[order(-N_UK, -N_Elsewhere), .(
+  `Demo data set` = paste("Demo set", set),
+  `UK sessions` = N_UK, `UK share` = pct(share_UK),
+  `Sessions elsewhere` = N_Elsewhere, `Share elsewhere` = pct(share_Elsewhere))]
+
+# What the class did, next to demo users elsewhere and UK own-data sessions
+dd_groups <- c("The class (UK, demo data, one afternoon)", "Demo data, outside the UK", "UK, own data")
+dd_g <- rbind(cls[, g := dd_groups[1]],
+              dd_s[uk == FALSE & demo_data == TRUE][, g := dd_groups[2]],
+              uk[demo_data == FALSE][, g := dd_groups[3]], fill = TRUE)
+dd_g[tele_dl[, .N, by = session], on = "session", n_dl := i.N]
+dd_g[is.na(n_dl), n_dl := 0L]
+dd_opened <- function(s, t) s %chin% tele_tabs[tab == t, session]
+dd$uk_what <- dd_g[, .(
+  `Telemetry sessions`    = .N,
+  `Median minutes`        = round(median(minutes)),
+  Prep                    = pct(mean(dd_opened(session, "Prep"))),
+  PCA                     = pct(mean(dd_opened(session, "PCA"))),
+  Stats                   = pct(mean(dd_opened(session, "Stats"))),
+  DEG                     = pct(mean(dd_opened(session, "DEG"))),
+  Pathway                 = pct(mean(dd_opened(session, "Pathway"))),
+  Downloaded              = pct(mean(downloaded)),
+  `Downloads per session` = round(mean(n_dl), 1),
+  Crashed                 = pct(mean(crashed))),
+  keyby = .(Sessions = factor(g, levels = dd_groups))]
+cls_what <- dd$uk_what[1]
+cls_dl <- tele_dl[session %chin% cls$session]
+dd$uk$n_dl    <- nrow(cls_dl)
+dd$uk$figures <- cls_dl[grepl("(png|pdf|svg)$", name), .N]
+dd$uk$dl_parts <- cls_dl[, .N, by = .(part = fcoalesce(unname(prefix_tab[sub("-.*$", "", name)]), "Other"))
+                         ][order(-N)][1:min(2, .N), part]
+```
+
+```{r}
+#| label: deep-china
+#| include: false
+
+# ---- Deep dive: why Chinese sessions rarely reach Pathway ----
+# Linked telemetry sessions that loaded data. Telemetry records the species
+# only as iDEP's ID number. "Common species" = the two most used IDs among
+# all linked sessions (found from the data).
+cn <- copy(tlink)[loaded_data == TRUE]
+cn[, place := factor(fifelse(country == "CN", "China", "Elsewhere"), levels = c("China", "Elsewhere"))]
+cn[, cernet := country == "CN" & grepl("^China Education and Research", asn_org)]
+common_sp <- cn[!is.na(species), .N, by = species][order(-N)][1:2, species]
+cn[, sp_group := factor(fifelse(species %chin% common_sp, "Two most common species", "Other species"),
+                        levels = c("Two most common species", "Other species"))]
+cn_cols <- c(China = "#f47230", Elsewhere = one_col)
+pw_sessions <- tele_dl[grepl("^pathway-", name), unique(session)]
+
+dd$cn <- list(
+  n          = cn[place == "China", .N],
+  n_cernet   = cn[cernet == TRUE, .N],
+  pw         = cn[place == "China", mean(reached_pathway)],
+  pw_else    = cn[place == "Elsewhere", mean(reached_pathway)],
+  pw_cernet  = cn[cernet == TRUE, mean(reached_pathway)],
+  deg        = cn[place == "China", mean(reached_deg)],
+  deg_else   = cn[place == "Elsewhere", mean(reached_deg)],
+  common     = common_sp,
+  common_cn  = cn[place == "China", mean(species %chin% common_sp)],
+  common_cer = cn[cernet == TRUE, mean(species %chin% common_sp)],
+  common_isp = cn[place == "China" & cernet == FALSE, mean(species %chin% common_sp)],
+  common_el  = cn[place == "Elsewhere", mean(species %chin% common_sp)],
+  n_deg      = cn[place == "China" & reached_deg == TRUE, .N])
+
+# Pathway among sessions that reached DEG, by species group and place
+dd$cn_species <- cn[reached_deg == TRUE, .(sessions = .N, value = mean(reached_pathway)),
+                    keyby = .(label = sp_group, group = place)]
+dd$cn_species[, text := paste0(label, ", ", group, ": ", percent(value, 0.1), " of ", sessions,
+                               " sessions that reached DEG opened Pathway")]
+spv <- function(g, p) dd$cn_species[label == g & group == p, value]
+
+# The species Chinese sessions use most, with every linked session worldwide
+top_cn_sp <- cn[place == "China" & !is.na(species), .N, by = species][order(-N)][1:min(8, .N), species]
+dd$cn_top_species <- cn[species %chin% top_cn_sp, .(
+  `Sessions with data`     = .N,
+  `From China`             = sum(place == "China"),
+  `Shared connections`     = uniqueN(ip_id),
+  `Reached DEG`            = sum(reached_deg),
+  `Opened Pathway, of those that reached DEG` = pct(mean(reached_pathway[reached_deg])),
+  `Downloaded Pathway results` = sum(session %chin% pw_sessions)),
+  by = .(`Species ID` = species)][order(-`From China`)]
+dd$cn_top_species[`Species ID` %chin% common_sp, `Species ID` := paste(`Species ID`, "(common)")]
+# Species used mostly from China where Pathway (almost) never happens
+cn_only <- cn[!is.na(species), .(n = .N, china = mean(place == "China"), deg = sum(reached_deg),
+                                 pw = mean(reached_pathway[reached_deg]),
+                                 pw_dl = sum(session %chin% pw_sessions)), by = species
+              ][china >= 0.5 & n >= 10 & pw < 0.25]
+dd$cn$rare_sp   <- cn_only$species
+dd$cn$rare_n    <- cn[place == "China" & species %chin% cn_only$species, .N]
+dd$cn$rare_pwdl <- sum(cn_only$pw_dl)
+
+# Last tab opened (sessions that switched tabs at all)
+lt <- cn[!is.na(last_tab), .N, by = .(place, label = last_tab)][, value := N / sum(N), by = place]
+lt_lv <- lt[place == "China"][order(-value), label]
+dd$cn_last <- lt[label %chin% lt_lv[1:min(7, length(lt_lv))], .(label, group = place, value, N)]
+dd$cn_last[, text := paste0(group, ": ", percent(value, 0.1), " of sessions last opened ", label, " (", N, ")")]
+dd$cn_last_lv <- lt_lv[1:min(7, length(lt_lv))]
+ltv <- function(t, p) lt[label == t & place == p, value]
+
+# Downloads by part of the app (share of each place's downloads)
+cdl <- tele_dl[cn[, .(session, place)], on = "session", nomatch = NULL]
+cdl[, part := fcoalesce(unname(prefix_tab[sub("-.*$", "", name)]), "Other")]
+dd$cn_dl <- dcast(cdl[, .N, by = .(place, part)][, share := N / sum(N), by = place],
+                  part ~ place, value.var = "share", fill = 0)[order(-China)]
+dd$cn_dl_deg <- dd$cn_dl[part == "DEG", .(China, Elsewhere)]
+dd$cn_dl[, `:=`(China = pct(China), Elsewhere = pct(Elsewhere))]
+setnames(dd$cn_dl, c("Part of the app", "Share of China's downloads", "Share of downloads elsewhere"))
+dd$cn_dl_sessions <- cn[, .(dl = mean(downloaded)), keyby = .(cernet, place)]
+
+# What it isn't: errors, enrichment inside DEG, ShinyGO afterwards (same
+# client = shared connection + browser, from the start of the telemetry
+# session to 2 hours after its end)
+cl_ua <- requests[!is.na(container) & is.na(removed_by) &
+                  container %chin% c(cn$container, sessions[app_group == "ShinyGO", container]),
+                  .(ua = user_agent[1]), by = container]
+cn[cl_ua, on = "container", ua := i.ua]
+go_s <- sessions[app_group == "ShinyGO", .(ip_id, container, go_start = start)]
+go_s[cl_ua, on = "container", ua := i.ua]
+cn[, `:=`(lo = start, hi = end + 7200)]
+go_hit <- go_s[cn, on = .(ip_id, ua, go_start >= lo, go_start <= hi), nomatch = NULL, i.session]
+cn[, shinygo_after := session %chin% go_hit]
+dd$cn_isnt <- cn[, .(
+  `Sessions with data`                     = .N,
+  `Error message`                          = pct(mean(had_error)),
+  Crashed                                  = pct(mean(crashed)),
+  `Used enrichment inside DEG (of those that reached DEG)` = pct(mean(deg_enrichment[reached_deg])),
+  `Opened ShinyGO within 2 hours`          = pct(mean(shinygo_after))), keyby = .(Place = place)]
+```
+
+```{r}
+#| label: deep-returning
+#| include: false
+
+# ---- Deep dive: why returning connections do more ----
+# Linked telemetry sessions (from telemetry-link). Each gets its shared
+# connection's first day with an app session (any app), so a returning
+# connection's sessions split into its first day and its later days.
+rt_conn <- sessions[, .(first_day = min(day), n_app = .N), by = ip_id]
+rt <- copy(tlink)[rt_conn, on = "ip_id", nomatch = NULL]
+rt_levels <- c("One day only", "Returning: first day", "Returning: later days")
+rt[, grp := factor(fcase(!returning, rt_levels[1],
+                         as.Date(start) == first_day, rt_levels[2],
+                         default = rt_levels[3]), levels = rt_levels)]
+rt[, conn := fifelse(returning, "Returning", "One day only")]
+
+# Shares out of the sessions with data (as in Telemetry by area)
+rt_measures <- function(d, by) d[loaded_data == TRUE, .(
+  `Sessions with data` = .N,
+  `Used a demo`        = mean(demo_data),
+  Downloaded           = mean(downloaded),
+  `Reached Pathway`    = mean(reached_pathway),
+  Crashed              = mean(crashed),
+  `Median minutes`     = round(median(minutes))), keyby = by]
+rt_pct <- function(d) {
+  d <- copy(d)
+  cols <- intersect(c("Used a demo", "Downloaded", "Reached Pathway", "Crashed"), names(d))
+  d[, (cols) := lapply(.SD, pct), .SDcols = cols]
+  d
+}
+
+# The three groups
+dd$rt_groups <- rt_measures(rt, "grp")
+setnames(dd$rt_groups, "grp", "Sessions")
+rtv <- function(g, col, d = dd$rt_groups) d[Sessions == g][[col]]
+dd$ch_rt <- melt(dd$rt_groups[, .(group = as.character(Sessions), n = `Sessions with data`,
+                                  `Used a demo`, Downloaded)],
+                 id.vars = c("group", "n"), variable.name = "label", value.name = "value")
+dd$ch_rt[, label := as.character(label)]
+dd$ch_rt[, text := paste0(group, "<br>", label, ": ", percent(value, 0.1), " of ",
+                          num(n), " sessions with data")]
+rt_cols <- setNames(c(gray_col, "#8fbcef", one_col), rt_levels)
+
+# The same connections on their first and later days: only returning
+# connections with sessions with data on both
+rt_ids <- rt[loaded_data == TRUE & returning == TRUE,
+             .(f = any(grp == rt_levels[2]), l = any(grp == rt_levels[3])), by = ip_id][f & l, ip_id]
+dd$rt_paired <- rt_measures(rt[ip_id %chin% rt_ids], "grp")
+setnames(dd$rt_paired, "grp", "Sessions")
+
+# Returning vs one day within each type of network (cloud is too small)
+dd$rt_network <- rt_measures(rt, c("network_type", "conn"))[`Sessions with data` >= 100]
+setnames(dd$rt_network, c("network_type", "conn"), c("Network type", "Shared connection"))
+
+# Connections with only 1-2 app sessions (no busy campus addresses)
+rt_small <- rt_measures(rt[n_app <= 2], "conn")
+# One-day connections with 6+ app sessions: mostly classes on a single day
+rt_busy <- rt[loaded_data == TRUE & !returning & n_app >= 6]
+
+# Did a connection come back after its first linked session with data went
+# badly or well? (the first one we can see, not necessarily its first visit)
+rt_first <- rt[loaded_data == TRUE][order(start), .SD[1], by = ip_id]
+rt_back_row <- function(label, keep) rt_first[keep, .(
+  `First linked session with data` = label,
+  `Shared connections`             = .N,
+  `Came back on another day`       = pct(mean(returning)))]
+dd$rt_back <- rbind(
+  rt_back_row("Crashed",              rt_first$crashed),
+  rt_back_row("Didn't crash",         !rt_first$crashed),
+  rt_back_row("Downloaded something", rt_first$downloaded),
+  rt_back_row("Downloaded nothing",   !rt_first$downloaded),
+  rt_back_row("Used a demo",          rt_first$demo_data),
+  rt_back_row("Used their own data",  !rt_first$demo_data))
+
+dd$rt <- list(
+  share_ret   = mean(rt$returning),
+  n_paired    = length(rt_ids),
+  dl_first_p  = rtv(rt_levels[2], "Downloaded", dd$rt_paired),
+  dl_later_p  = rtv(rt_levels[3], "Downloaded", dd$rt_paired),
+  dl_small_r  = rt_small[conn == "Returning", Downloaded],
+  dl_small_o  = rt_small[conn == "One day only", Downloaded],
+  busy_n      = nrow(rt_busy),
+  busy_demo   = mean(rt_busy$demo_data),
+  demo_quiet  = rt[loaded_data == TRUE & !returning & n_app < 6, mean(demo_data)],
+  uni_r       = rt[, mean(network_type[returning] == "University / research")],
+  uni_o       = rt[, mean(network_type[!returning] == "University / research")],
+  crash_back  = dd$rt_back[1, `Came back on another day`],
+  crash_n     = dd$rt_back[1, `Shared connections`],
+  ok_back     = dd$rt_back[2, `Came back on another day`])
+rtn <- function(nt, cn, col) dd$rt_network[`Network type` == nt & `Shared connection` == cn][[col]]
+```
+
+```{r}
+#| label: deep-universities
+#| include: false
+
+# ---- Deep dive: universities vs internet providers ----
+# Linked telemetry sessions (from telemetry-link) on university / research
+# networks and on internet providers (cloud networks are too few).
+un_levels <- c("University / research", "Internet provider / other")
+un <- copy(tlink)[network_type %chin% un_levels]
+un[, nt := factor(network_type, levels = un_levels)]
+un_uni <- un[nt == un_levels[1]]
+un_isp <- un[nt == un_levels[2]]
+
+# "Loaded data" is out of all sessions; the rest out of sessions with data
+un_measures <- c(`Loaded data` = "loaded_data", `Reached DEG` = "reached_deg",
+                 `Reached Pathway` = "reached_pathway", Downloaded = "downloaded")
+un_rate <- function(d, v) if (v == "loaded_data") mean(d$loaded_data) else mean(d[[v]][d$loaded_data])
+# Internet providers reweighted to the universities' country mix: each
+# country's internet-provider share, weighted by how many university
+# sessions come from that country (countries with both)
+un_std <- function(v) {
+  d <- if (v == "loaded_data") un else un[loaded_data == TRUE]
+  r <- d[, .(rate = mean(get(v)), n = .N), by = .(country, nt)]
+  w <- merge(r[nt == un_levels[1]], r[nt == un_levels[2]], by = "country", suffixes = c("_u", "_i"))
+  weighted.mean(w$rate_i, w$n_u)
+}
+un_groups <- c("Universities", "Internet providers",
+               "Internet providers, if from the same countries as universities")
+dd$ch_un <- rbindlist(lapply(names(un_measures), function(lbl) {
+  v <- un_measures[[lbl]]
+  data.table(label = lbl, group = factor(un_groups, levels = un_groups),
+             value = c(un_rate(un_uni, v), un_rate(un_isp, v), un_std(v)))
+}))
+dd$ch_un[, text := paste0(group, "<br>", label, ": ", percent(value, 0.1))]
+un_cols <- setNames(c(one_col, "#b5b3ad", "#6b6b6b"), un_groups)
+unv <- function(lbl, g) dd$ch_un[label == lbl & group == un_groups[g], value]
+
+# Country by country (countries with 40+ sessions with data in both groups)
+un_c <- un[, .(all = .N, n = sum(loaded_data), ld = mean(loaded_data),
+               pw = mean(reached_pathway[loaded_data])), by = .(country, nt)]
+un_w <- merge(un_c[nt == un_levels[1]], un_c[nt == un_levels[2]], by = "country",
+              suffixes = c("_u", "_i"))[n_u >= 40 & n_i >= 40][order(-(all_u + all_i))]
+dd$un_ctry <- un_w[, .(
+  Country = country,
+  `Universities: sessions with data`       = n_u,
+  `Internet providers: sessions with data` = n_i,
+  `Loaded data: universities`              = pct(ld_u),
+  `Loaded data: internet providers`        = pct(ld_i),
+  `Pathway: universities`                  = pct(pw_u),
+  `Pathway: internet providers`            = pct(pw_i))]
+
+# First telemetry session in the app session vs later ones (after a Reset
+# or reload), and what the sessions without data did
+setorder(un, container, start)
+un[, first := seq_len(.N) == 1L, by = container]
+un_first_lv <- c("First in the app session", "After a Reset or reload")
+dd$un_first <- un[, .(
+  `Telemetry sessions`        = .N,
+  `Loaded data`               = pct(mean(loaded_data)),
+  `Uploaded, never loaded`    = pct(mean(uploaded & !loaded_data)),
+  `Never uploaded or loaded`  = pct(mean(!uploaded & !loaded_data))),
+  keyby = .(Network = nt,
+            Session = factor(fifelse(first, un_first_lv[1], un_first_lv[2]), levels = un_first_lv))]
+
+# Other explanations checked: phones (nginx user agent) and office hours
+# (local hour estimated from the longitude, Monday-Friday 8:00-18:00)
+un_ua <- requests[container %chin% un$container & is.na(removed_by), .(ua = user_agent[1]), by = container]
+un[un_ua, on = "container", mobile := grepl("Mobile|Android|iPhone|iPad", i.ua)]
+un[sessions, on = "container", lon := i.lon]
+un[, office := !wday(start) %in% c(1, 7) & (hour(start) + round(lon / 15)) %% 24 >= 8 &
+               (hour(start) + round(lon / 15)) %% 24 < 18]
+
+dd$un <- list(
+  ld_std     = unv("Loaded data", 3),
+  cn_isp     = mean(un_isp$country == "CN"),
+  cn_uni     = mean(un_uni$country == "CN"),
+  cn_isp_pw  = un_isp[country == "CN", mean(reached_pathway[loaded_data])],
+  pw_up      = un_w[pw_u > pw_i, country],
+  pw_down    = un_w[pw_u < pw_i, country],
+  mobile     = mean(un$mobile, na.rm = TRUE),
+  office_u   = un[nt == un_levels[1], mean(office, na.rm = TRUE)],
+  office_i   = un[nt == un_levels[2], mean(office, na.rm = TRUE)],
+  office_ld_u = un[nt == un_levels[1] & office == TRUE, mean(loaded_data)],
+  office_ld_i = un[nt == un_levels[2] & office == TRUE, mean(loaded_data)],
+  never_u    = un[nt == un_levels[1], mean(!uploaded & !loaded_data)],
+  never_i    = un[nt == un_levels[2], mean(!uploaded & !loaded_data)],
+  fail_u     = un[nt == un_levels[1], mean(uploaded & !loaded_data)],
+  fail_i     = un[nt == un_levels[2], mean(uploaded & !loaded_data)],
+  first_u    = un[nt == un_levels[1] & first == TRUE, mean(loaded_data)],
+  first_i    = un[nt == un_levels[2] & first == TRUE, mean(loaded_data)],
+  later_u    = un[nt == un_levels[1] & first == FALSE, mean(loaded_data)],
+  later_i    = un[nt == un_levels[2] & first == FALSE, mean(loaded_data)],
+  nl_min_u   = un[nt == un_levels[1] & loaded_data == FALSE, median(minutes)],
+  nl_min_i   = un[nt == un_levels[2] & loaded_data == FALSE, median(minutes)])
+```
+
+```{r}
+#| label: deep-ai
+#| include: false
+
+# ---- Deep dive: why sessions from AI assistants download more ----
+# Linked telemetry sessions (from telemetry-link) that came from an AI
+# assistant, a search engine or directly (no referrer).
+ai_levels <- c("AI assistant", "Search engine", "Direct / unknown")
+ai_cols   <- setNames(c("#f47230", one_col, gray_col), ai_levels)
+ai_all <- copy(tlink)
+ai_all[sessions, on = "container", `:=`(lg = i.log, site = i.source_detail)]
+ai <- ai_all[source %chin% ai_levels]
+ai[, src := factor(as.character(source), levels = ai_levels)]
+ai[, prep := session %chin% tele_tabs[tab == "Prep", session]]
+ai_d <- ai[loaded_data == TRUE]
+
+# Downloads of the sessions with data, by part of the app and kind
+ai_dl <- tele_dl[ai_d[, .(session, src)], on = "session", nomatch = NULL]
+ai_parts <- c("Pre-process", "Clustering", "PCA", "DEG", "Pathway", "Other")
+ai_dl[, part := fcoalesce(unname(prefix_tab[sub("-.*$", "", name)]), "Other")]
+ai_dl[!part %chin% ai_parts, part := "Other"]
+ai_dl[, figure := grepl("(png|pdf|svg)$", name)]
+dd$ch_ai <- ai_dl[, .N, by = .(label = part, group = src)][, value := N / sum(N), by = group]
+dd$ch_ai[, group := factor(group, levels = ai_levels)]
+dd$ch_ai[, text := paste0(group, "<br>", label, ": ", percent(value, 0.1), " of downloads (", num(N), ")")]
+aip <- function(part, s) dd$ch_ai[label == part & group == s, value]
+
+# One row per source. Loaded data is out of all sessions, the rest out of
+# the sessions with data.
+dd$ai_table <- ai[, .(
+  `Sessions with data`  = sum(loaded_data),
+  `Loaded data`         = mean(loaded_data),
+  `Opened Prep`         = mean(prep[loaded_data]),
+  `Reached Pathway`     = mean(reached_pathway[loaded_data]),
+  Downloaded            = mean(downloaded[loaded_data])), keyby = .(Source = src)]
+ai_per <- ai_dl[, .(`Downloads per downloading session` = round(.N / uniqueN(session), 1),
+                    `Figures, share of downloads` = mean(figure)), keyby = .(Source = src)]
+dd$ai_table <- ai_per[dd$ai_table, on = "Source"]
+setcolorder(dd$ai_table, c("Source", "Sessions with data", "Loaded data", "Opened Prep",
+                           "Reached Pathway", "Downloaded"))
+aiv <- function(s, col) dd$ai_table[Source == s][[col]]
+
+# Search engine sessions reweighted to the AI sessions' country mix: each
+# country's search share, weighted by its number of AI sessions
+ai_std <- function(v, base = "Search engine") {
+  d <- if (v == "loaded_data") ai else ai_d
+  r <- d[src %in% c("AI assistant", base), .(rate = mean(get(v)), n = .N), by = .(country, src)]
+  w <- merge(r[src == "AI assistant"], r[src == base], by = "country", suffixes = c("_a", "_b"))
+  weighted.mean(w$rate_b, w$n_a)
+}
+dd$ai_table <- rbind(dd$ai_table, data.table(
+  Source = "Search engine, same countries as AI", `Loaded data` = ai_std("loaded_data"),
+  `Opened Prep` = ai_std("prep"), `Reached Pathway` = ai_std("reached_pathway"),
+  Downloaded = ai_std("downloaded")), fill = TRUE)
+ai_show <- copy(dd$ai_table)
+ai_pcols <- c("Loaded data", "Opened Prep", "Reached Pathway", "Downloaded", "Figures, share of downloads")
+ai_show[, (ai_pcols) := lapply(.SD, function(x) fifelse(is.na(x), NA_character_, pct(x))), .SDcols = ai_pcols]
+
+# The same within university networks and internet providers
+dd$ai_network <- ai_d[network_type %chin% c("University / research", "Internet provider / other"), .(
+  `Sessions with data` = .N, Downloaded = pct(mean(downloaded))),
+  keyby = .(`Network type` = network_type, Source = src)]
+ain <- function(nt, s) ai_d[network_type == nt & src == s, mean(downloaded)]
+
+# A few busy connections? Leave out those with 15+ AI sessions with data
+ai_busy <- ai_d[src == "AI assistant", .N, by = ip_id][N >= 15, ip_id]
+# Counted per shared connection: did any of its sessions with data download?
+ai_conn <- ai_d[, .(dl = any(downloaded)), by = .(ip_id, src)][, .(conns = .N, dl = mean(dl)), keyby = src]
+
+ai_log <- ai_all[, .(share = mean(source == "AI assistant")), keyby = lg]
+dd$ai <- list(
+  n          = ai[src == "AI assistant", .N],
+  n_data     = ai_d[src == "AI assistant", .N],
+  n_conns    = ai_d[src == "AI assistant", uniqueN(ip_id)],
+  n_chatgpt  = ai[src == "AI assistant", sum(grepl("chatgpt", site, fixed = TRUE))],
+  log1       = ai_log[lg == first_log, share],
+  log2       = ai_log[lg == second_log, share],
+  uni_ai     = ai[src == "AI assistant", mean(network_type == "University / research")],
+  uni_other  = ai[src != "AI assistant", mean(network_type == "University / research")],
+  ret_ai     = ai[src == "AI assistant", mean(returning)],
+  ret_other  = ai[src != "AI assistant", mean(returning)],
+  std_search = ai_std("downloaded"),
+  std_direct = ai_std("downloaded", "Direct / unknown"),
+  n_busy     = length(ai_busy),
+  dl_nobusy  = ai_d[src == "AI assistant" & !ip_id %chin% ai_busy, mean(downloaded)],
+  conn_ai    = ai_conn[src == "AI assistant", dl],
+  conn_s     = ai_conn[src == "Search engine", dl],
+  conn_d     = ai_conn[src == "Direct / unknown", dl])
+```
+
+```{r}
+#| label: deep-crashes
+#| include: false
+
+# ---- Deep dive: are crashes more common in some areas? ----
+# Linked telemetry sessions with data (from telemetry-link), with the tab
+# and message of each crash (from 03_clean_telemetry.R)
+cr_s <- copy(tlink)[loaded_data == TRUE]
+cr_s[tele_crashes, on = "session", `:=`(crash_tab = i.tab, crash_msg = i.message)]
+cr_rate <- mean(cr_s$crashed)
+cr_c <- cr_s[crashed == TRUE]
+cr_where_lv <- c("Data (reading the file)", "Prep", "Stats", "Other tabs")
+cr_c[, where := factor(fcase(crash_tab == "Data", cr_where_lv[1], crash_tab == "Prep", "Prep",
+                             crash_tab == "Stats", "Stats", default = cr_where_lv[4]), levels = cr_where_lv)]
+# Messages that differ only in numbers count as one (N = any number);
+# backticks and $ as HTML codes so the table shows them as written
+cr_c[, msg := gsub("$", "&#36;", gsub("`", "&#96;", gsub("[0-9]+", "N", sub(" at .*", "", crash_msg)),
+                                      fixed = TRUE), fixed = TRUE)]
+top_msg <- function(m) { x <- sort(table(m), decreasing = TRUE); paste0(names(x)[1], " (", x[[1]], ")") }
+
+# Where crashes happen
+dd$cr_where <- cr_c[, .(Crashes = .N, `Shared connections` = uniqueN(ip_id),
+                        `Most common message (crashes)` = top_msg(msg)), keyby = .(`Where it crashed` = where)]
+
+# Repeats: connections that crashed more than once
+cr_conn <- cr_c[, .N, by = ip_id]
+
+# Countries with 50+ sessions with data: crash rate against the range
+# expected by chance, allowing for the number of countries compared
+# (two-sided, 5% split over all of them)
+cr_ctry <- cr_s[, .(n = .N, crashes = sum(crashed), conns_crashed = uniqueN(ip_id[crashed])),
+                by = country][n >= 50][order(-n)]
+cr_alpha <- 0.05 / nrow(cr_ctry)
+cr_ctry[, `:=`(rate = crashes / n,
+               lo = qbinom(cr_alpha / 2, n, cr_rate) / n,
+               hi = qbinom(1 - cr_alpha / 2, n, cr_rate) / n)]
+cr_ctry[, outside := rate < lo | rate > hi]
+dd$ch_cr <- cr_ctry[, .(label = country, value = rate, lo, hi, outside,
+  text = paste0(country, ": ", crashes, " of ", num(n), " sessions with data crashed (",
+                percent(rate, 0.1), ")<br>Range by chance: ", percent(lo, 0.1), " to ", percent(hi, 0.1)))]
+dd$cr_ctry <- cr_ctry[, .(Country = country, `Sessions with data` = n, Crashes = crashes,
+                          `Crash rate` = pct(rate), `Shared connections that crashed` = conns_crashed,
+                          `Outside the range by chance` = fifelse(outside, "Yes", ""))]
+
+# Indonesia and Italy (flagged in Telemetry by area / outside the range)
+cr_place <- function(cc) {
+  x <- cr_c[country == cc]
+  list(n = cr_s[country == cc, .N], crashes = nrow(x), conns = uniqueN(x$ip_id),
+       per_conn = paste(sort(x[, .N, by = ip_id]$N, decreasing = TRUE), collapse = ", "),
+       data = sum(x$where == cr_where_lv[1]), prep = sum(x$where == "Prep"),
+       conns_all = cr_s[country == cc, uniqueN(ip_id)])
+}
+cr_by <- function(col, key) cr_s[get(col) == key, mean(crashed)]
+dd$cr <- list(
+  n_data     = nrow(cr_s),
+  n_crash    = nrow(cr_c),
+  data_share = mean(cr_c$where == cr_where_lv[1]),
+  n_data_cr  = sum(cr_c$where == cr_where_lv[1]),
+  top3       = head(cr_c[where == cr_where_lv[1], .N, by = msg][order(-N)], 3),
+  crash_conns = nrow(cr_conn),
+  multi_conns = cr_conn[N >= 2, .N],
+  multi_share = cr_conn[N >= 2, sum(N)] / nrow(cr_c),
+  n_ctry     = nrow(cr_ctry),
+  outside    = cr_ctry[outside == TRUE, country],
+  uni        = cr_by("network_type", "University / research"),
+  isp        = cr_by("network_type", "Internet provider / other"),
+  search     = cr_by("source", "Search engine"),
+  direct     = cr_by("source", "Direct / unknown"),
+  ai         = cr_by("source", "AI assistant"),
+  conn_rate  = cr_s[, .(c = any(crashed)), by = ip_id][, mean(c)],
+  id         = cr_place("ID"),
+  it         = cr_place("IT"))
 ```
 
 ```{r}
@@ -1157,8 +1769,9 @@ tiles(`App sessions` = num(n_sess),
 - **Telemetry linked to nginx:** `r pct(nrow(link) / n_tl)` of iDEP 2.5.0's
   telemetry sessions could be matched to their nginx app session by the
   time they closed, which shows what people do in the app by area (see
-  **Telemetry by area**). For example, UK sessions use demo data far more
-  often, and returning connections bring their own data and crash less.
+  **Telemetry by area**). For example, returning connections bring their
+  own data and crash less, and a UK class working through a demo data set
+  shows up on one afternoon (see **Deep dives**).
 
 ### App sessions per day
 
@@ -1683,12 +2296,18 @@ tiles(`Daily correlation` = cs("Correlation with telemetry (daily)", "nginx, aft
   counts the Pre-process gene table loading, which probably happens as soon
   as data loads, while telemetry counts opening the tab. Telemetry's share is
   also lowered by the empty sessions a Reset or reload leaves behind.
-- **Downloads have the same names in both.** Every download name in
-  telemetry also shows up in nginx. The `r tc$dl_overview$nginx[2] - tc$dl_overview$"In both"[2]`
-  names only nginx sees are rare PDF / SVG versions of a few plots, which
-  telemetry doesn't seem to log. nginx counts more download requests, partly
+- **Downloads have the same names in both.** Every download name nginx
+  sees also appears in telemetry, PDF and SVG included. The
+  `r tc$dl_overview$nginx[2] - tc$dl_overview$"In both"[2]` names seen only
+  in nginx on the compared days come from a handful of app sessions whose
+  downloads telemetry mostly didn't record, not from formats telemetry
+  skips. nginx counts more download requests, partly
   because `r percent(tc$dl_failed$failed / tc$dl_failed$requests, 0.1)` of them failed
   (`r num(tc$dl_failed$crashed)` with a server error: the download crashed).
+- **Telemetry misses some sessions entirely:** in
+  `r pct(tg$none_share)` of the iDEP 2.5.0 app sessions that downloaded
+  something, telemetry logged none of the downloads (see **Sessions
+  telemetry doesn't record** below).
 - **Telemetry sessions are shorter** (median
   `r tc$length$Median[2]` vs `r tc$length$Median[1]` minutes): an nginx app
   session runs until the tab closes, while a telemetry session ends at a
@@ -1734,6 +2353,15 @@ each.
 pair_bars(tc$ch_parts, "Downloads", pct_axis = FALSE,
           lv = tc$ch_parts[group == "Telemetry"][order(-value), label])
 ```
+
+#### Downloads and download names in each source
+
+**Downloads** counts every download on the compared days: one nginx
+request or one telemetry event each. **Download names** counts the
+different files people downloaded (each has its own name in the app, e.g.
+`deg-download_lfc`). **In both** is how many names show up in both
+sources. The few names only nginx sees are explained in **Sessions
+telemetry doesn't record** below.
 
 ```{r}
 #| echo: false
@@ -1785,6 +2413,63 @@ is grouped the same way.
 pair_bars(tc$ch_browsers, "Share of sessions",
           lv = tc$ch_browsers[group == "Telemetry"][order(-value), label], height = 300)
 ```
+
+### Sessions telemetry doesn't record
+
+nginx sees more iDEP 2.5.0 downloads than telemetry. To find out why, each
+download nginx served is matched to a telemetry download event with the
+same name, close in time. Telemetry logs a download when the button is
+clicked and nginx when the file has been sent, and a report or a large
+heatmap can take a while to build, so the two times can be tens of seconds
+apart:
+
+```{r}
+#| echo: false
+kable(tg$windows)
+```
+
+From here on, a download counts as **logged by telemetry** when a telemetry
+event with the same name comes within `r tg_window` seconds of it.
+
+Failed and repeated requests explain a little more of the gap: a download
+that crashed or was cancelled is often missing from telemetry, and a
+browser sometimes asks for the same file twice.
+
+<details><summary>Logged by telemetry, by how the nginx request went</summary>
+
+```{r}
+#| echo: false
+kable(tg$requests, format.args = list(big.mark = ","))
+```
+
+</details>
+
+**The rest is whole app sessions.** Telemetry logged
+`r pct(tg$ok_logged)` of the successful downloads (first requests only).
+The ones it missed are mostly in app sessions where it logged **none** of
+the downloads, and those sessions almost never link to a telemetry session
+(see **Telemetry by area**). For them, telemetry seems to have recorded
+nothing at all.
+
+```{r}
+#| echo: false
+kable(tg$sessions, format.args = list(big.mark = ","),
+      caption = "iDEP 2.5.0 app sessions with a successful download, by how many of their downloads telemetry logged")
+```
+
+- `r num(tg$none_n)` app sessions (`r pct(tg$none_share)` of those with a
+  successful download) had none of their downloads logged. They hold
+  `r pct(tg$missed_in_none)` of the successful downloads telemetry missed.
+- It isn't about the kind of file: telemetry logged
+  `r knitr::combine_words(tg$kinds[order(kind), paste0(pct(logged), " of ", kind)])`.
+- It only goes one way: `r pct(tg$reverse)` of telemetry's downloads have a
+  matching nginx request, so telemetry doesn't log downloads that didn't
+  happen. It misses some sessions.
+- So telemetry **undercounts** iDEP 2.5.0 use somewhat, in sessions as well
+  as downloads. The data doesn't say why. Possible reasons: a way to turn
+  telemetry off (the app has an "information we collect" page), or
+  telemetry failing to start for some sessions. A question for the iDEP
+  team.
 
 ### What only one source can see
 
@@ -1948,9 +2633,9 @@ of those, `r pct(lk$all[["Reached DEG"]])` reached DEG,
 
 - **The UK uses demo data far more:**
   `r lkp(lk$country, "Country", "GB", "Used a demo")` of UK sessions with data
-  used a demo, against `r pct(lk$all[["Used a demo"]])` overall (on the Jisc
-  research network,
-  `r percent(lk$universities[grepl("^Jisc", Network), "Used a demo"][[1]], 0.1)`).
+  used a demo, against `r pct(lk$all[["Used a demo"]])` overall. Almost all
+  of it is one afternoon: `r dd$uk$n_class` sessions on one network on
+  `r dd$uk$class_day`, most likely a class (see **Deep dives**).
 - **China rarely gets to Pathway:** `r lkp(lk$country, "Country", "CN", "Reached Pathway")`
   of Chinese sessions with data, against `r pct(lk$all[["Reached Pathway"]])`
   overall (the CERNET research network even less). The data doesn't say
@@ -1963,21 +2648,25 @@ of those, `r pct(lk$all[["Reached DEG"]])` reached DEG,
   (`r lkp(lk$returning, "Shared connection", "Returning (apps on 2+ days)", "Downloaded")`
   vs `r lkp(lk$returning, "Shared connection", "One day only", "Downloaded")`) and crash less
   (`r lkp(lk$returning, "Shared connection", "Returning (apps on 2+ days)", "Crashed")`
-  vs `r lkp(lk$returning, "Shared connection", "One day only", "Crashed")`): regulars
-  bring their own data and know the app.
+  vs `r lkp(lk$returning, "Shared connection", "One day only", "Crashed")`). They
+  already do so on their first day, so it's who comes back, not practice
+  (see **Deep dives**).
 - **Universities load data more often**
   (`r lkp(lk$network_type, "Network type", "University / research", "Loaded data")`
   vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Loaded data")`
-  for internet providers), and once data is loaded they go a little further
-  (Pathway `r lkp(lk$network_type, "Network type", "University / research", "Reached Pathway")`
-  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Reached Pathway")`).
+  for internet providers). They also reach Pathway more often
+  (`r lkp(lk$network_type, "Network type", "University / research", "Reached Pathway")`
+  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Reached Pathway")`),
+  but that part comes from which countries they are in (see **Deep dives**).
 - **People from AI assistants download more:**
   `r lkp(lk$source, "Came from", "AI assistant", "Downloaded")` of their sessions
   with data, against `r lkp(lk$source, "Came from", "Direct / unknown", "Downloaded")`
-  for direct visits.
+  for direct visits. Almost all of them come from ChatGPT, and they take
+  more figures and Pathway results (see **Deep dives**).
 - **Crashes are rare everywhere** (around `r pct(lk$all[["Crashed"]])` of
   sessions with data). Differences between groups are a few sessions each,
-  so treat them as noise unless a group is large.
+  often the same people retrying a file that crashes, so treat them as
+  noise unless a group is large (see **Deep dives**).
 
 ### By type of network
 
@@ -2045,6 +2734,570 @@ one means a page reload or Reset started over inside the same app.
 kable(lk$per_container, format.args = list(big.mark = ","))
 ```
 
+## Deep dives
+
+The **Telemetry by area** tab found differences between areas. Each
+sub-tab here takes one of them and looks for **why** it happens, using the
+same linked telemetry sessions. Only totals for groups are shown.
+
+::: {.panel-tabset}
+
+### UK demo data
+
+**The finding:** `r pct(dd$uk$share_demo)` of UK telemetry sessions with
+data used one of iDEP's demo data sets, against `r pct(dd$uk$all_demo)`
+outside the UK. Why?
+
+```{r}
+#| echo: false
+tiles(`UK sessions with data` = num(dd$uk$n_data),
+      `Used a demo data set` = num(dd$uk$n_demo),
+      `Of those, on one afternoon` = num(dd$uk$n_class),
+      `Shared connections behind that afternoon` = num(dd$uk$conns))
+```
+
+**Key findings**
+
+- **It's one afternoon.** `r dd$uk$n_class` of the `r dd$uk$n_demo` UK
+  demo sessions were on `r dd$uk$class_day`, on the `r dd$uk$class_net`
+  network, starting between `r dd$uk$first` and `r dd$uk$last` UK time
+  (`r dd$uk$busy_n` of them between `r sprintf("%02d:00 and %02d:00", dd$uk$busy_hour, dd$uk$busy_hour + 1)`).
+  They came from only `r dd$uk$conns` shared connections, and three of
+  those carried `r dd$uk$top3`: many computers behind a few campus
+  addresses.
+- **Everyone used the same demo data set:** demo set `r dd$uk$set` in
+  `r pct(dd$uk$set_share)` of these sessions. Outside the UK, only
+  `r pct(dd$uk$set_else)` of demo sessions use it (the favourite there is
+  demo set `r dd$uk$top_else`).
+- **Without that afternoon, the UK uses demos less than average:**
+  `r dd$uk$n_rest_demo` of its other `r num(dd$uk$n_rest)` sessions with data
+  (`r pct(dd$uk$share_rest)`), against `r pct(dd$uk$all_demo)` outside the
+  UK.
+- **They followed along rather than taking results away.** These sessions
+  stayed long (median `r cls_what$"Median minutes"` minutes) and went
+  through the main tabs (DEG `r cls_what$DEG`), but only
+  `r cls_what$Downloaded` downloaded anything: `r dd$uk$n_dl` downloads in
+  all, `r if (dd$uk$figures == 0) "none" else dd$uk$figures` of them figures, mostly from
+  `r knitr::combine_words(dd$uk$dl_parts)`.
+- **So this is most likely a class or workshop** working through iDEP 2.5.0
+  with one demo data set. The data can't say which university: the
+  `r dd$uk$class_net` network carries many UK universities, and the location
+  of its addresses isn't reliable.
+
+#### UK sessions with data per day
+
+Days in UK time. The gap is the time between the two logs (no data).
+
+```{r}
+#| echo: false
+p <- ggplot(dd$ch_uk_days, aes(uk_day, N, fill = data, text = text)) +
+  geom_col(width = 0.8, position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = c("Own data" = one_col, "Demo data" = "#f47230")) +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "Telemetry sessions with data") + theme_report("y")
+ptly(p, 320, legend = "top")
+```
+
+#### `r dd$uk$class_day`, by hour (UK time)
+
+Every UK session with data that day, by the hour it started.
+
+```{r}
+#| echo: false
+p <- ggplot(dd$ch_uk_hours, aes(hour, N, fill = data, text = text)) +
+  geom_col(width = 0.8, position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = c("Own data" = one_col, "Demo data" = "#f47230")) +
+  scale_x_continuous(breaks = seq(0, 23, 2), labels = sprintf("%02d:00", seq(0, 23, 2)),
+                     limits = c(-0.5, 23.5)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Hour the session started (UK time)", y = "Telemetry sessions") + theme_report("y")
+ptly(p, 300, legend = "top")
+```
+
+#### Which demo data set
+
+iDEP has several demo data sets; telemetry records only their number. Share
+of each place's demo sessions.
+
+```{r}
+#| echo: false
+kable(dd$uk_sets, format.args = list(big.mark = ","))
+```
+
+#### What the class did
+
+Share of each group's telemetry sessions that opened each tab, downloaded
+anything or crashed.
+
+```{r}
+#| echo: false
+kable(dd$uk_what, format.args = list(big.mark = ","))
+```
+
+### China and Pathway
+
+**The finding:** only `r pct(dd$cn$pw)` of Chinese telemetry sessions with
+data open the Pathway tab, against `r pct(dd$cn$pw_else)` elsewhere, and on
+China's research network (CERNET) `r pct(dd$cn$pw_cernet)`. They reach DEG
+almost as often (`r pct(dd$cn$deg)` vs `r pct(dd$cn$deg_else)`), so they
+stop after it. Why?
+
+Telemetry records the species only as iDEP's ID number. The **two most
+common species** below are IDs `r dd$cn$common[1]` and `r dd$cn$common[2]`,
+the two most used everywhere (probably human and mouse). The numbers are
+small: `r num(dd$cn$n)` Chinese sessions with data, `r dd$cn$n_deg` of them
+reached DEG.
+
+```{r}
+#| echo: false
+tiles(`Chinese sessions with data` = num(dd$cn$n),
+      `Opened Pathway` = pct(dd$cn$pw),
+      `On the two most common species: China` = pct(dd$cn$common_cn),
+      `On the two most common species: CERNET` = pct(dd$cn$common_cer),
+      `On the two most common species: elsewhere` = pct(dd$cn$common_el))
+```
+
+**Key findings**
+
+- **With the common species, China is like everyone else.** Of the Chinese
+  sessions on the two most common species that reached DEG,
+  `r pct(spv("Two most common species", "China"))` went on to Pathway, against
+  `r pct(spv("Two most common species", "Elsewhere"))` elsewhere.
+- **Most Chinese sessions use other species**: only `r pct(dd$cn$common_isp)`
+  of sessions on Chinese internet providers and `r pct(dd$cn$common_cer)` on
+  CERNET use the two common ones, against `r pct(dd$cn$common_el)`
+  elsewhere. With other species, only
+  `r pct(spv("Other species", "China"))` of Chinese sessions that reached DEG
+  went on to Pathway. That isn't true of other species in general:
+  elsewhere it's `r pct(spv("Other species", "Elsewhere"))`.
+- **A few species are used almost only from China, and with them Pathway
+  hardly happens:** IDs `r knitr::combine_words(dd$cn$rare_sp)`
+  (`r dd$cn$rare_n` Chinese sessions). Nobody anywhere downloaded Pathway
+  results with them (`r dd$cn$rare_pwdl` downloads). Possibly iDEP has
+  little or no pathway data for these species; the names behind the IDs
+  are a question for the iDEP team.
+- **What they do instead: stop at Stats or DEG and take the gene lists
+  away.** `r pct(ltv("Stats", "China"))` of Chinese sessions last opened
+  Stats (`r pct(ltv("Stats", "Elsewhere"))` elsewhere), and
+  `r pct(dd$cn_dl_deg$China)` of their downloads come from DEG
+  (`r pct(dd$cn_dl_deg$Elsewhere)` elsewhere): significant genes, fold
+  changes, gene lists. On CERNET `r pct(dd$cn_dl_sessions[cernet == TRUE, dl])`
+  of sessions with data downloaded something. The gene lists probably go to
+  another enrichment tool.
+- **It isn't errors, and it isn't ShinyGO** (see the last table): error and
+  crash rates are close to elsewhere, Chinese sessions use the enrichment
+  inside the DEG tab less, and hardly any open ShinyGO afterwards.
+
+#### Pathway after DEG, by species
+
+Share of the sessions that reached DEG that went on to open Pathway.
+
+```{r}
+#| echo: false
+pair_bars(dd$cn_species, "Opened Pathway, of the sessions that reached DEG",
+          lv = levels(cn$sp_group), cols = cn_cols, height = 200)
+```
+
+#### The species Chinese sessions use most
+
+Every linked session with data on these species, worldwide. **(common)**
+marks the two most common species.
+
+```{r}
+#| echo: false
+kable(dd$cn_top_species, format.args = list(big.mark = ","))
+```
+
+#### The last tab opened
+
+Share of sessions that switched tabs at all, by the last tab they opened
+(the tabs most common in China).
+
+```{r}
+#| echo: false
+pair_bars(dd$cn_last, "Share of sessions", lv = dd$cn_last_lv, cols = cn_cols)
+```
+
+#### What they download
+
+```{r}
+#| echo: false
+kable(dd$cn_dl)
+```
+
+#### What it isn't
+
+**Opened ShinyGO within 2 hours** = the same shared connection and browser
+opened ShinyGO (the lab's enrichment app) during the session or up to 2
+hours after it.
+
+```{r}
+#| echo: false
+kable(dd$cn_isnt, format.args = list(big.mark = ","))
+```
+
+### Returning connections
+
+**The finding:** telemetry sessions from **returning** shared connections
+(apps opened on 2+ days) use fewer demos and download more than sessions
+from connections seen on one day only. Is that because people get better
+with practice, or because different people come back?
+
+To tell them apart, each returning connection's sessions are split into
+its **first day** and its **later days**. If practice made the difference,
+the first day would look like the one-day connections and only the later
+days would do more.
+
+```{r}
+#| echo: false
+tiles(`Linked sessions from returning connections` = pct(dd$rt$share_ret),
+      `Downloaded: returning, first day` = pct(rtv(rt_levels[2], "Downloaded")),
+      `Downloaded: returning, later days` = pct(rtv(rt_levels[3], "Downloaded")),
+      `Downloaded: one day only` = pct(rtv(rt_levels[1], "Downloaded")))
+```
+
+**Key findings**
+
+- **Different people come back; they don't learn on the way.** On their
+  first day, returning connections already download more
+  (`r pct(rtv(rt_levels[2], "Downloaded"))` vs `r pct(rtv(rt_levels[1], "Downloaded"))`)
+  and use fewer demos (`r pct(rtv(rt_levels[2], "Used a demo"))` vs
+  `r pct(rtv(rt_levels[1], "Used a demo"))`). Later days add little. For
+  the `r dd$rt$n_paired` connections with sessions on both their first and
+  later days, the later days look the same as the first
+  (`r pct(dd$rt$dl_later_p)` vs `r pct(dd$rt$dl_first_p)` downloaded).
+- **It isn't just universities.** Returning connections are more often
+  university networks (`r pct(dd$rt$uni_r)` of their sessions vs
+  `r pct(dd$rt$uni_o)`), but the gap shows up within each type: universities
+  `r pct(rtn("University / research", "Returning", "Downloaded"))` vs
+  `r pct(rtn("University / research", "One day only", "Downloaded"))` downloaded,
+  internet providers `r pct(rtn("Internet provider / other", "Returning", "Downloaded"))`
+  vs `r pct(rtn("Internet provider / other", "One day only", "Downloaded"))`. It also
+  shows up for connections with only one or two app sessions
+  (`r pct(dd$rt$dl_small_r)` vs `r pct(dd$rt$dl_small_o)`), so busy campus
+  addresses don't explain it either.
+- **Classes make the demo gap look bigger.** One-day connections with 6 or
+  more app sessions (`r num(dd$rt$busy_n)` sessions with data, such as the
+  UK class) used a demo `r pct(dd$rt$busy_demo)` of the time. The other
+  one-day connections used one `r pct(dd$rt$demo_quiet)` of the time, still
+  more than returning connections.
+- **A crash doesn't keep people away.** Of the connections whose first
+  linked session with data crashed, `r dd$rt$crash_back` came back on another
+  day, about as many as when it didn't crash (`r dd$rt$ok_back`). Only
+  `r dd$rt$crash_n` connections crashed, though, and the crash gap between
+  the groups is about one point, so it isn't a finding on its own.
+- **So "returning" marks people with real work to do:** they bring their own
+  data from the start and take results away. **Caveat:** home and mobile
+  connections often change address, so some people who did come back count
+  as "one day only". That makes the gap smaller than it really is, not larger.
+
+#### First day vs later days
+
+Share of the sessions with data that used a demo or downloaded something.
+
+```{r}
+#| echo: false
+pair_bars(dd$ch_rt, "Share of sessions with data", lv = c("Used a demo", "Downloaded"),
+          cols = rt_cols, height = 260)
+```
+
+```{r}
+#| echo: false
+kable(rt_pct(dd$rt_groups), format.args = list(big.mark = ","))
+```
+
+#### Within each type of network
+
+Cloud networks have too few sessions to show.
+
+```{r}
+#| echo: false
+kable(rt_pct(dd$rt_network), format.args = list(big.mark = ","))
+```
+
+<details><summary>Did a connection come back after its first session?</summary>
+
+The first linked iDEP 2.5.0 session with data of each shared connection,
+and whether the connection opened apps again on another day. That session
+is the first one that can be linked, not always the connection's first
+visit.
+
+```{r}
+#| echo: false
+kable(dd$rt_back, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### Universities
+
+**The finding:** telemetry sessions from university and research networks
+load data more often than sessions from internet providers (home, mobile
+and company networks), and once data is loaded they go a little further,
+e.g. to Pathway. Why?
+
+Universities and internet providers don't come from the same countries: a
+third of the university sessions are from Japan, and many internet-provider
+sessions are from China. So each comparison is also made as if the
+internet-provider sessions came from the **same countries as the university
+sessions** (each country's share, weighted by its number of university
+sessions).
+
+```{r}
+#| echo: false
+tiles(`Loaded data: universities vs internet providers` =
+        paste(pct(unv("Loaded data", 1)), "vs", pct(unv("Loaded data", 2))),
+      `Reached Pathway: universities` = pct(unv("Reached Pathway", 1)),
+      `Reached Pathway: internet providers` = pct(unv("Reached Pathway", 2)),
+      `Reached Pathway: internet providers, same countries` = pct(unv("Reached Pathway", 3)))
+```
+
+**Key findings**
+
+- **Going further is about countries, not universities.** Universities reach
+  Pathway in `r pct(unv("Reached Pathway", 1))` of sessions with data,
+  internet providers in `r pct(unv("Reached Pathway", 2))`. From the same
+  countries, internet providers would reach it in
+  `r pct(unv("Reached Pathway", 3))`, no less than universities. The same
+  holds for DEG and downloads (see the chart). Much of the gap is China:
+  Chinese internet providers are `r pct(dd$un$cn_isp)` of internet-provider
+  sessions (`r pct(dd$un$cn_uni)` of university ones), and only
+  `r pct(dd$un$cn_isp_pw)` of them reach Pathway (see **China and
+  Pathway**). Country by country it goes both ways: universities reach
+  Pathway more often in `r knitr::combine_words(dd$un$pw_up)`, and less
+  often in `r knitr::combine_words(dd$un$pw_down)`.
+- **Loading data is a real difference.** `r pct(unv("Loaded data", 1))` of
+  university sessions load data, against `r pct(unv("Loaded data", 2))` for
+  internet providers, and still `r pct(dd$un$ld_std)` from the same countries.
+  It isn't the time of day: `r pct(dd$un$office_u)` of university sessions
+  are in local office hours against `r pct(dd$un$office_i)`, but within
+  office hours the gap stays (`r pct(dd$un$office_ld_u)` vs
+  `r pct(dd$un$office_ld_i)`). It isn't phones either: only
+  `r pct(dd$un$mobile)` of sessions are on a phone or tablet.
+- **The gap is sessions that never try anything.** `r pct(dd$un$never_i)` of
+  internet-provider sessions never upload a file or load a demo, against
+  `r pct(dd$un$never_u)` at universities. Failed uploads are rare in both
+  (`r pct(dd$un$fail_i)` vs `r pct(dd$un$fail_u)`). The gap is biggest in
+  the first telemetry session of an app session (universities
+  `r pct(dd$un$first_u)`, internet providers `r pct(dd$un$first_i)` loaded
+  data); the sessions after a Reset or reload are closer
+  (`r pct(dd$un$later_u)` vs `r pct(dd$un$later_i)`).
+- **These aren't quick bounces.** Sessions without data last a median of
+  `r round(dd$un$nl_min_i)` minutes on internet providers and
+  `r round(dd$un$nl_min_u)` at universities. More people on internet
+  providers seem to look around iDEP without using it on their own data,
+  e.g. checking what it does before they need it. The data can't say who
+  they are.
+
+#### Universities, internet providers, and the same countries
+
+The third bar is the internet providers' share if their sessions came from
+the same countries as the university sessions. Loaded data is out of all
+sessions; the other measures are out of the sessions with data.
+
+```{r}
+#| echo: false
+pair_bars(dd$ch_un, "Share of sessions", lv = names(un_measures), cols = un_cols, height = 360)
+```
+
+#### Country by country
+
+Countries with at least 40 sessions with data from both kinds of network.
+
+```{r}
+#| echo: false
+kable(dd$un_ctry, format.args = list(big.mark = ","))
+```
+
+<details><summary>First session in the app session vs after a Reset or reload</summary>
+
+A Reset or page reload starts a new telemetry session inside the same app
+session (see **Telemetry by area**).
+
+```{r}
+#| echo: false
+kable(dd$un_first, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### AI assistants
+
+**The finding:** telemetry sessions that came from an AI assistant download
+something more often than sessions from a search engine or with no
+referrer (direct). Why?
+
+```{r}
+#| echo: false
+tiles(`AI share of linked sessions, by log` = paste(pct(dd$ai$log1), "→", pct(dd$ai$log2)),
+      `Downloaded: AI assistant` = pct(aiv("AI assistant", "Downloaded")),
+      `Downloaded: search engine` = pct(aiv("Search engine", "Downloaded")),
+      `Downloaded: direct` = pct(aiv("Direct / unknown", "Downloaded")))
+```
+
+**Key findings**
+
+- **"AI assistant" means ChatGPT, and it's growing.** ChatGPT sent
+  `r num(dd$ai$n_chatgpt)` of the `r num(dd$ai$n)` linked AI sessions. AI
+  went from `r pct(dd$ai$log1)` of linked sessions in the `r lab1` log to
+  `r pct(dd$ai$log2)` in the `r lab2` log.
+- **It isn't who they are.** AI visitors are less often on university
+  networks (`r pct(dd$ai$uni_ai)` vs `r pct(dd$ai$uni_other)` for search and
+  direct) and less often from returning connections (`r pct(dd$ai$ret_ai)` vs
+  `r pct(dd$ai$ret_other)`), both groups that usually download more. From the
+  same countries as the AI sessions, search would download in
+  `r pct(dd$ai$std_search)` and direct in `r pct(dd$ai$std_direct)`, so the
+  gap stays. It isn't a few busy connections either: without the
+  `r dd$ai$n_busy` with 15 or more AI sessions, AI sessions still download in
+  `r pct(dd$ai$dl_nobusy)`.
+- **The gap is on internet providers:**
+  `r pct(ain("Internet provider / other", "AI assistant"))` of AI sessions
+  there download, against `r pct(ain("Internet provider / other", "Search engine"))`
+  (search) and `r pct(ain("Internet provider / other", "Direct / unknown"))`
+  (direct). At universities it's smaller
+  (`r pct(ain("University / research", "AI assistant"))` vs
+  `r pct(ain("University / research", "Search engine"))` and
+  `r pct(ain("University / research", "Direct / unknown"))`).
+- **They take different things.** AI sessions that download take more
+  (`r aiv("AI assistant", "Downloads per downloading session")` downloads
+  vs `r aiv("Search engine", "Downloads per downloading session")` for
+  search), and more of them are figures
+  (`r pct(aiv("AI assistant", "Figures, share of downloads"))` vs
+  `r pct(aiv("Search engine", "Figures, share of downloads"))`). More come
+  from Pre-process (`r pct(aip("Pre-process", "AI assistant"))` vs
+  `r pct(aip("Pre-process", "Search engine"))`) and Pathway
+  (`r pct(aip("Pathway", "AI assistant"))` vs
+  `r pct(aip("Pathway", "Search engine"))`), fewer from DEG
+  (`r pct(aip("DEG", "AI assistant"))` vs `r pct(aip("DEG", "Search engine"))`).
+  It looks like people who arrive with one task in mind (a plot, a pathway
+  result), get it and leave. That is a guess: nginx doesn't show what the
+  AI assistant told them.
+- **Caveats:** these are `r num(dd$ai$n_data)` AI sessions with data from
+  `r num(dd$ai$n_conns)` shared connections. Counted per connection (did any
+  of its sessions download?), the gap is smaller: `r pct(dd$ai$conn_ai)` vs
+  `r pct(dd$ai$conn_s)` (search) and `r pct(dd$ai$conn_d)` (direct).
+
+#### What they download
+
+Each source's downloads by the part of the app they came from (share of
+that source's downloads).
+
+```{r}
+#| echo: false
+pair_bars(dd$ch_ai, "Share of downloads", lv = ai_parts, cols = ai_cols, height = 420)
+```
+
+#### AI assistants, search engines and direct
+
+Loaded data is out of all sessions; the other shares are out of the
+sessions with data. The last row is the search-engine share if those
+sessions came from the same countries as the AI sessions.
+
+```{r}
+#| echo: false
+old_na <- options(knitr.kable.NA = "")
+kable(ai_show, format.args = list(big.mark = ","))
+options(old_na)
+```
+
+<details><summary>Within university networks and internet providers</summary>
+
+```{r}
+#| echo: false
+kable(dd$ai_network, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### Crashes
+
+**The finding:** a crash (an error that ends the session) happens in about
+`r pct(dd$cr$n_crash / dd$cr$n_data)` of telemetry sessions with data, but
+a few countries look higher, Indonesia most of all in the **Telemetry by
+area** tab. Are crashes more common in some areas?
+
+```{r}
+#| echo: false
+tiles(`Sessions with data that crashed` = pct(dd$cr$n_crash / dd$cr$n_data),
+      `Crashes while reading the uploaded file` = pct(dd$cr$data_share),
+      `Crashes from connections that crashed more than once` = pct(dd$cr$multi_share),
+      `Countries outside the range by chance` = paste(length(dd$cr$outside), "of", dd$cr$n_ctry))
+```
+
+**Key findings**
+
+- **Crashes are about as common everywhere.** University networks
+  `r pct(dd$cr$uni)`, internet providers `r pct(dd$cr$isp)`; from a search
+  engine `r pct(dd$cr$search)`, direct `r pct(dd$cr$direct)`, AI assistants
+  `r pct(dd$cr$ai)` (few sessions).
+- **Most crashes happen while iDEP reads the uploaded file:**
+  `r dd$cr$n_data_cr` of the `r dd$cr$n_crash` crashes are on the Data tab.
+  The most common messages there are
+  `r knitr::combine_words(paste0('"', dd$cr$top3$msg, '" (', dd$cr$top3$N, ")"))`.
+  So a crash depends on the file someone brings, not on where they are.
+- **Crashes come in repeats.** `r dd$cr$multi_conns` of the
+  `r dd$cr$crash_conns` shared connections that crashed did so more than
+  once, and they hold `r pct(dd$cr$multi_share)` of all crashes: someone
+  tries the same file again. In a country with few sessions, one or two
+  people like that are enough to raise its crash rate.
+- **Indonesia and Italy come down to a handful of connections.** Of
+  `r dd$cr$n_ctry` countries compared, only
+  `r if (length(dd$cr$outside)) knitr::combine_words(dd$cr$outside) else "none"`
+  falls outside the range expected by chance. Italy's `r dd$cr$it$crashes`
+  crashes came from `r dd$cr$it$conns` connections (`r dd$cr$it$per_conn`
+  crashes each), `r dd$cr$it$data` of them while reading the file.
+  Indonesia's `r dd$cr$id$crashes` came from `r dd$cr$id$conns` connections
+  (`r dd$cr$id$per_conn`), `r dd$cr$id$prep` of them on Prep. Counting each
+  connection once, `r dd$cr$it$conns` of `r dd$cr$it$conns_all` Italian and
+  `r dd$cr$id$conns` of `r dd$cr$id$conns_all` Indonesian connections
+  crashed, against `r pct(dd$cr$conn_rate)` of all connections: higher, but
+  a few labs with one problem file each would do it.
+- **So crashes are a file problem, not an area problem.** The files and
+  steps that crash iDEP are listed in the telemetry report
+  (*Where iDEP falls short*).
+
+#### Crash rate by country
+
+Countries with at least 50 sessions with data. The gray bar is the range a
+country's crash rate falls in by chance, given its number of sessions and
+allowing for `r dd$cr$n_ctry` countries being compared; the dashed line is
+the rate for all countries. Orange dots are outside the range.
+
+```{r}
+#| echo: false
+d <- copy(dd$ch_cr)[, label := factor(label, levels = rev(label))]
+p <- ggplot(d, aes(y = label)) +
+  geom_linerange(aes(xmin = lo, xmax = hi), linewidth = 5, colour = "#e7e7e7") +
+  geom_vline(xintercept = cr_rate, linetype = "dashed", colour = gray_col) +
+  geom_point(aes(x = value, colour = outside, text = text), size = 2.6) +
+  scale_colour_manual(values = c(`FALSE` = one_col, `TRUE` = "#f47230")) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0.01, 0.05))) +
+  labs(x = "Sessions with data that crashed", y = NULL) + theme_report("x")
+ptly(p, 26 * nrow(d) + 90) |> layout(showlegend = FALSE)
+```
+
+#### Where crashes happen
+
+The tab the session was on when it crashed, and the most common message
+there (numbers shown as N).
+
+```{r}
+#| echo: false
+kable(dd$cr_where, format.args = list(big.mark = ","))
+```
+
+<details><summary>Every country in the chart</summary>
+
+```{r}
+#| echo: false
+kable(dd$cr_ctry, format.args = list(big.mark = ","))
+```
+
+</details>
+
+:::
+
 
 ## Data Wrangling
 
@@ -2058,10 +3311,15 @@ rendered (see `README.md`):
    below) and saves the clean table.
 3. `03_clean_telemetry.R`: iDEP's own session log, for the cross-check.
 
-This tab shows the code of steps 2 and 3. The report only reads their
-output. The tables from each step are in the **Data Wrangling Info** tab.
+This tab has the code of steps 2 and 3 (**Code**) and the tables from each
+step, to see what was cleaned out (**What was cleaned out**). The report
+only reads the scripts' output.
 
-### Setup and read the anonymized data
+::: {.panel-tabset}
+
+### Code
+
+#### Setup and read the anonymized data
 
 The raw log is never read here. Each `ip_id` is a **shared connection**:
 it can be one person, a household, or a whole university behind one
@@ -2077,7 +3335,7 @@ address.
 #| eval: false
 ```
 
-### Label each request: which app
+#### Label each request: which app
 
 The server runs many Shiny apps through ShinyProxy, not just iDEP. Each app
 has a landing page named after it (`/idep/`, `/idep96/`, `/go/`, ...).
@@ -2107,7 +3365,7 @@ Each container is one **app session**: someone opened an app once. The
 #| eval: false
 ```
 
-### Label each request: what kind
+#### Label each request: what kind
 
 Rules are checked in order and the first match wins:
 
@@ -2128,9 +3386,9 @@ Rules are checked in order and the first match wins:
 #| eval: false
 ```
 
-### Remove bots
+#### Remove bots
 
-Bots are removed in layers, and the **Data Wrangling Info** tab shows how
+Bots are removed in layers, and **What was cleaned out** shows how
 much each layer takes out. For this step only, traffic is grouped by
 **client** = shared connection + browser (user agent). That way one bot
 behind a university's shared address doesn't take the real people on that
@@ -2183,7 +3441,7 @@ What's left is treated as people. Removed rows stay in `requests` with a
 #| eval: false
 ```
 
-### Build the app sessions table
+#### Build the app sessions table
 
 One row per app session that went live, with where it came from. A session
 uses the shared connection of its first request (about 1 in 10 sessions
@@ -2200,7 +3458,7 @@ Jisc, India's National Knowledge Network, Germany's DFN, France's Renater),
 #| eval: false
 ```
 
-### Where each app session came from
+#### Where each app session came from
 
 Opening an app starts at its landing page (`/idep/`, `/go/`, ...). The
 landing page's **referrer** is the website the person came from. Browsers
@@ -2234,7 +3492,7 @@ from a source, how many led to an app session within 10 minutes.
 #| eval: false
 ```
 
-### What people do inside the apps
+#### What people do inside the apps
 
 Every file someone downloads from an app has a name, and the name says
 which part of the app it came from. In iDEP 2.x (and idep20) the name starts
@@ -2261,7 +3519,7 @@ doesn't cover.
 #| eval: false
 ```
 
-### Local installs (Docker / scripts)
+#### Local installs (Docker / scripts)
 
 Some people run iDEP on their own computer, from the Docker image or a
 local R install. To do that they download iDEP's database from this server
@@ -2287,7 +3545,7 @@ The script then saves everything to `nginx_clean_<log date>.rds`:
 #| eval: false
 ```
 
-### Count by area
+#### Count by area
 
 From here on the code runs in this report. For any grouping (country, city,
 network, ...): shared connections, how many came back on another day, how
@@ -2302,7 +3560,7 @@ counts as one shared connection.
 #| echo: true
 ```
 
-### Count by traffic source
+#### Count by traffic source
 
 Where app sessions came from, overall and split by app, network type and
 country. Shares are of each row's app sessions.
@@ -2314,7 +3572,7 @@ country. Shares are of each row's app sessions.
 #| echo: true
 ```
 
-### Count features
+#### Count features
 
 Tables for the **Features** tab. Everything is counted in **app sessions**:
 someone who clicks the same download five times counts once.
@@ -2326,7 +3584,7 @@ someone who clicks the same download five times counts once.
 #| echo: true
 ```
 
-### Count universities
+#### Count universities
 
 Tables for the **Universities** tab: every University / research network,
 with one list for iDEP and one for ShinyGO. Some networks carry many
@@ -2343,7 +3601,7 @@ universities, hospitals and institutes.
 #| echo: true
 ```
 
-### Count returning networks
+#### Count returning networks
 
 Tables for the **Returning** tab. Start from every shared connection that
 opened an app in the first log, and check whether it opened one again in the
@@ -2358,7 +3616,7 @@ same notes as in the Universities tab.
 #| echo: true
 ```
 
-### Count old iDEP use
+#### Count old iDEP use
 
 Tables for the **Old iDEP** tab. Each iDEP session gets its version
 (idep20, idep96, idep11 and idep210 by name, the rest as "Other old"), and
@@ -2373,7 +3631,7 @@ them is in app sessions per day.
 #| echo: true
 ```
 
-### Cross-check with telemetry
+#### Cross-check with telemetry
 
 iDEP 2.5.0 also logs its own sessions (telemetry). The telemetry snapshot
 (`r tele_rds$source`) covers both logs, so the check runs on every
@@ -2400,7 +3658,7 @@ The comparison runs here:
 #| echo: true
 ```
 
-### Compare with telemetry
+#### Compare with telemetry
 
 Tables for the **Telemetry** tab: the same iDEP 2.5.0 measures from nginx
 and from telemetry, on the days both cover. The steps use each source's own
@@ -2414,7 +3672,7 @@ Downloads are matched by name, which is the same in both.
 #| echo: true
 ```
 
-### Link telemetry sessions to nginx app sessions
+#### Link telemetry sessions to nginx app sessions
 
 Tables for the **Telemetry by area** tab (which explains the method in
 words). Telemetry has no address, but nginx logs each live connection
@@ -2432,12 +3690,116 @@ exist only while the report renders.
 #| echo: true
 ```
 
+#### Downloads telemetry doesn't record
 
-## Data Wrangling Info
+Tables for **Sessions telemetry doesn't record** in the **Telemetry** tab.
+Each nginx download (iDEP 2.5.0, on the compared days) is matched to the
+closest telemetry download event with the same name. It counts as logged
+within `r tg_window` seconds. Then each app session is sorted by how many of
+its successful downloads telemetry logged, and checked against the links
+from the step above.
+
+```{r}
+#| label: telemetry-gaps-code
+#| ref.label: telemetry-gaps
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: UK demo data
+
+Tables for the **UK demo data** sub-tab of **Deep dives**. Starts from the
+linked telemetry sessions that loaded data. The day and network with the
+most UK demo sessions is taken as the class (found from the data, not typed
+in); the rest of the UK is compared without it. Tabs opened and the demo
+data set come from `03_clean_telemetry.R`.
+
+```{r}
+#| label: deep-uk-code
+#| ref.label: deep-uk
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: China and Pathway
+
+Tables for the **China and Pathway** sub-tab of **Deep dives**. Starts from
+the linked telemetry sessions that loaded data. The two most common species
+are found from the data. Species, last tab and enrichment inside DEG come
+from `03_clean_telemetry.R`; ShinyGO afterwards is matched in nginx by the
+same shared connection and browser.
+
+```{r}
+#| label: deep-china-code
+#| ref.label: deep-china
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: Returning connections
+
+Tables for the **Returning connections** sub-tab of **Deep dives**. Starts
+from the linked telemetry sessions. Each shared connection's first day is
+the first day it opened any app; a returning connection's sessions on that
+day count as its first day, the rest as later days.
+
+```{r}
+#| label: deep-returning-code
+#| ref.label: deep-returning
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: Universities
+
+Tables for the **Universities** sub-tab of **Deep dives**. Starts from the
+linked telemetry sessions on university / research networks and internet
+providers. The "same countries" share takes each country's
+internet-provider share and weights it by the number of university
+sessions from that country (only countries with both). Phones come from
+nginx's user agent; office hours are estimated from the longitude.
+
+```{r}
+#| label: deep-universities-code
+#| ref.label: deep-universities
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: AI assistants
+
+Tables for the **AI assistants** sub-tab of **Deep dives**. Starts from the
+linked telemetry sessions that came from an AI assistant, a search engine
+or directly. The "same countries" row weights each country's search-engine
+share by its number of AI sessions (only countries with both).
+
+```{r}
+#| label: deep-ai-code
+#| ref.label: deep-ai
+#| eval: false
+#| echo: true
+```
+
+#### Deep dive: Crashes
+
+Tables for the **Crashes** sub-tab of **Deep dives**. Starts from the
+linked telemetry sessions with data; `03_clean_telemetry.R` adds each
+crash's tab and message (its first fatal error). The range by chance for
+each country comes from the binomial distribution at the overall crash
+rate, with the 5% split over all the countries compared.
+
+```{r}
+#| label: deep-crashes-code
+#| ref.label: deep-crashes
+#| eval: false
+#| echo: true
+```
+
+### What was cleaned out
 
 Tables from each cleaning step, to see what was cleaned out.
 
-### Does the cleaning work? nginx vs telemetry
+#### Does the cleaning work? nginx vs telemetry
 
 iDEP 2.5.0 sessions per day (UTC) on the full days of each log,
 `r paste(check_lab$period, collapse = " and ")`. Telemetry has no bots, so
@@ -2471,7 +3833,7 @@ kable(info$compare_table, format.args = list(big.mark = ","))
 
 </details>
 
-### The data
+#### The data
 
 ```{r}
 #| echo: false
@@ -2501,7 +3863,7 @@ kable(info$status, format.args = list(big.mark = ","))
 
 </details>
 
-### Which app each request was for
+#### Which app each request was for
 
 ```{r}
 #| echo: false
@@ -2518,7 +3880,7 @@ tbl(info$app_versions, first_width = 160)
 
 </details>
 
-### What kind of request
+#### What kind of request
 
 Requests per kind and app, before removing bots:
 
@@ -2527,7 +3889,7 @@ Requests per kind and app, before removing bots:
 kable(info$kinds, format.args = list(big.mark = ","))
 ```
 
-### Bot removal
+#### Bot removal
 
 Requests left after each layer (hover for what the layer removed and the
 app sessions left). A shared connection only counts as removed once *all*
@@ -2550,7 +3912,7 @@ tbl(info$top_bots, first_width = 400)
 
 </details>
 
-### After cleaning
+#### After cleaning
 
 Traffic treated as people, by app:
 
@@ -2559,7 +3921,7 @@ Traffic treated as people, by app:
 kable(info$human_apps, format.args = list(big.mark = ","))
 ```
 
-### Traffic sources
+#### Traffic sources
 
 ```{r}
 #| echo: false
@@ -2575,7 +3937,7 @@ tbl(info$source_sites, first_width = 160)
 
 </details>
 
-### Features: naming downloads
+#### Features: naming downloads
 
 ```{r}
 #| echo: false
@@ -2591,7 +3953,7 @@ tbl(info$feature_names, first_width = 140)
 
 </details>
 
-### Local installs (Docker / scripts)
+#### Local installs (Docker / scripts)
 
 Database downloads by tools such as `curl`, counted apart from the
 browser traffic. These show that someone set up iDEP on their own machine,
@@ -2611,6 +3973,8 @@ tbl(info$local_install_files, first_width = 140)
 ```
 
 </details>
+
+:::
 
 :::
 
