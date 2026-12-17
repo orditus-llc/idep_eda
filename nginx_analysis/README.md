@@ -76,7 +76,7 @@ names to use only those. The report reads the newest `nginx_clean_*.rds` and
 | `paths.R` | Folder settings shared by the scripts and the report |
 | `01_anonymize_nginx.R` | Parses the log, location/network lookup, hashes IPs, drops them |
 | `02_clean_nginx.R` | Labels app and request kind, removes bots in layers, builds app sessions |
-| `03_clean_telemetry.R` | Start time of each iDEP telemetry session, for the cross-check |
+| `03_clean_telemetry.R` | One row per iDEP telemetry session (start, end, steps reached, browser) and its downloads, for the cross-check and the Telemetry tab |
 | `nginx_analysis.qmd` | The report: shows the cleaning code, its tables, and the analysis |
 
 ## Credit

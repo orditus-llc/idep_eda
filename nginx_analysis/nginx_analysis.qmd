@@ -4,6 +4,9 @@ author: "Thomas Shields"
 format:
   html:
     embed-resources: true
+    include-in-header:
+      # Browser-tab icon: a green hexagon with a white "N" (an SVG, base64)
+      text: <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPHBvbHlnb24gcG9pbnRzPSIzMiwyIDU4LDE3IDU4LDQ3IDMyLDYyIDYsNDcgNiwxNyIgZmlsbD0iIzAwOTYzOSIvPgogIDxwYXRoIGQ9Ik0yMSA0NiBWMTggTDQzIDQ2IFYxOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjciCiAgICAgICAgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cjwvc3ZnPgo=">
     code-fold: true
     code-summary: "Show code"
     grid:
@@ -62,7 +65,10 @@ if (file.exists("02_clean_nginx.R")) {
 }
 
 clean <- readRDS(newest_file(data_dir, r'(^nginx_clean_.*\.rds$)'))
-tele  <- readRDS(newest_file(data_dir, r'(^telemetry_sessions_.*\.rds$)'))
+tele_rds <- readRDS(newest_file(data_dir, r'(^telemetry_sessions_.*\.rds$)'))
+# (copy() makes the tables read from .rds ready for data.table joins)
+tele     <- copy(tele_rds$sessions)       # one row per iDEP 2.5.0 telemetry session
+tele_dl  <- copy(tele_rds$downloads)      # every download in telemetry
 
 requests    <- clean$requests             # every request; people = is.na(removed_by)
 human       <- requests[is.na(removed_by)]
@@ -587,8 +593,17 @@ ret$networks <- ret_table(conn_ret)   # filtered by network type in the report
 #| label: telemetry-check
 #| include: false
 
-# Full days both sources cover (nginx misses the first 80 minutes of Oct 15)
-check_days <- seq(as.Date("2026-10-15"), as.Date("2026-10-24"), by = "day")
+# Days (UTC) both sources cover: nginx has at least 90% of the day (Oct 15
+# misses only its first 80 minutes; the other first and last days are cut
+# short) and the telemetry snapshot runs past it
+check_days <- log_periods[, .(day = seq(as.Date(from), as.Date(to), by = "day")), by = .(log, from, to)]
+check_days[, hours := as.numeric(difftime(pmin(to, as.POSIXct(day + 1)), pmax(from, as.POSIXct(day)),
+                                          units = "hours"))]
+check_days <- check_days[hours >= 0.9 * 24 & day < max(tele$day), .(day, log)]
+# Label of each checked period, e.g. "Oct 15–24"
+check_lab <- check_days[, .(period = paste0(format(min(day), "%b %d"), "–", format(max(day), "%b %d"))),
+                        keyby = log]
+check_days[check_lab, on = "log", period := i.period]
 
 nginx_all <- requests[app_group == "iDEP 2.5.0" & !is.na(container),
                       .(day = as.Date(min(time))), by = container][, .N, by = day]
@@ -598,7 +613,8 @@ tele_daily  <- tele[, .N, by = day]
 compare <- rbindlist(list(
   nginx_clean[, .(day, sessions = N, source = "nginx, after bot removal")],
   tele_daily[,  .(day, sessions = N, source = "Telemetry")],
-  nginx_all[,   .(day, sessions = N, source = "nginx, before bot removal")]))[day %in% check_days]
+  nginx_all[,   .(day, sessions = N, source = "nginx, before bot removal")]))
+compare <- compare[check_days, on = "day", nomatch = NULL]
 compare[, source := factor(source, levels = c("nginx, after bot removal", "Telemetry",
                                               "nginx, before bot removal"))]
 
@@ -607,31 +623,289 @@ compare[, source := factor(source, levels = c("nginx, after bot removal", "Telem
 # automatic reconnect after a network blip.
 nginx_ws <- human[app_group == "iDEP 2.5.0" & status == 101, .N, by = .(day = as.Date(time))]
 
-info$compare_table <- dcast(compare, day ~ source, value.var = "sessions")
+info$compare_table <- dcast(compare, period + day ~ source, value.var = "sessions", fill = 0)
 info$compare_table[nginx_ws, on = "day", `nginx live connections, after bot removal` := i.N]
-setnames(info$compare_table, "day", "Day")
+setnames(info$compare_table, c("period", "day"), c("Log", "Day"))
+setorder(info$compare_table, Day)
 
-tel <- info$compare_table$Telemetry
-info$compare_stats <- rbindlist(lapply(
-  c("nginx, after bot removal", "nginx, before bot removal",
-    "nginx live connections, after bot removal"),
-  function(col) data.table(
-    `nginx measure` = col,
-    `Correlation with telemetry (daily)` = round(cor(info$compare_table[[col]], tel), 2),
-    `Total, Oct 15–24` = sum(info$compare_table[[col]]),
-    `Per telemetry session` = round(sum(info$compare_table[[col]]) / sum(tel), 2))))
+# Per log, and both logs together
+measures <- c("nginx, after bot removal", "nginx, before bot removal",
+              "nginx live connections, after bot removal")
+stat_rows <- function(d, period) rbindlist(lapply(measures, function(col) data.table(
+  Log = period,
+  `nginx measure` = col,
+  `Correlation with telemetry (daily)` = round(cor(d[[col]], d$Telemetry), 2),
+  `nginx total` = sum(d[[col]]),
+  `Telemetry total` = sum(d$Telemetry),
+  `Per telemetry session` = round(sum(d[[col]]) / sum(d$Telemetry), 2))))
+info$compare_stats <- rbindlist(c(
+  lapply(check_lab$period, function(p) stat_rows(info$compare_table[Log == p], p)),
+  list(stat_rows(info$compare_table, "Both logs"))))
+# One number from the stats, for the text: cs("nginx total", "nginx, after bot removal")
+cs <- function(column, measure, period = "Both logs")
+  info$compare_stats[Log == period & `nginx measure` == measure][[column]]
 
-info$compare_plot <- ggplot(compare, aes(day, sessions, colour = source, group = source,
+# Lines break between the logs
+info$compare_plot <- ggplot(compare, aes(day, sessions, colour = source, group = interaction(source, log),
                                          text = paste0(format(day, "%a %b %d"), "<br>", source, ": ", comma(sessions)))) +
   geom_line(linewidth = 0.7) +
-  geom_point(size = 2.2) +
+  geom_point(size = 1.8) +
   scale_colour_manual(values = c("#257de0", "#f47230", "#00b894")) +
-  scale_x_date(date_breaks = "1 day", date_labels = "%a\n%b %d") +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
   scale_y_continuous(limits = c(0, NA), labels = comma) +
   labs(x = NULL, y = "iDEP 2.5.0 sessions per day", colour = NULL) +
   theme_minimal(base_size = 12) +
   theme(legend.position = "top", panel.grid.minor = element_blank(),
         panel.grid.major.x = element_blank())
+```
+
+```{r}
+#| label: telemetry-compare
+#| include: false
+
+# ---- nginx vs telemetry: iDEP 2.5.0 on the days both sources cover ----
+# The two can't be joined session by session (telemetry has no address), so
+# everything here compares totals and shares. Units differ a little: an nginx
+# app session is one app container, and a page reload or Reset inside it
+# starts a new telemetry session.
+tc <- list()
+src_cols2 <- c(nginx = "#257de0", Telemetry = "#f47230")
+
+# nginx and telemetry side by side, one pair of bars per label (first on top)
+pair_bars <- function(d, xlab, pct_axis = TRUE, lv = unique(d$label), height = NULL) {
+  p <- ggplot(d, aes(value, factor(label, levels = rev(lv)), fill = group, text = text)) +
+    geom_col(width = 0.75, position = position_dodge2(reverse = TRUE, preserve = "single")) +
+    scale_fill_manual(values = src_cols2) +
+    scale_x_continuous(labels = if (pct_axis) percent else comma, expand = expansion(mult = c(0, 0.05))) +
+    labs(x = xlab, y = NULL) + theme_report("x")
+  ptly(p, height %||% (40 * length(lv) + 110), legend = "top")
+}
+ng <- sessions[app_group == "iDEP 2.5.0" & day %in% check_days$day]
+te <- tele[day %in% check_days$day]
+
+# Step by step, as a share of each source's own sessions
+step_names <- c("Opened the app", "Uploaded a file", "Reached Pre-process", "Reached DEG",
+                "Reached Pathway", "Downloaded anything")
+step_counts <- function(d) c(nrow(d), sum(d$uploaded), sum(d$reached_preprocess), sum(d$reached_deg),
+                             sum(d$reached_pathway), sum(d$downloaded))
+tc$funnel <- data.table(Step = step_names, `nginx app sessions` = step_counts(ng),
+                        `Telemetry sessions` = step_counts(te))
+tc$funnel[, `nginx share` := pct(`nginx app sessions` / `nginx app sessions`[1])]
+tc$funnel[, `Telemetry share` := pct(`Telemetry sessions` / `Telemetry sessions`[1])]
+tc$ch_funnel <- rbind(
+  tc$funnel[, .(label = Step, group = "nginx", value = `nginx app sessions` / `nginx app sessions`[1],
+                n = `nginx app sessions`)],
+  tc$funnel[, .(label = Step, group = "Telemetry", value = `Telemetry sessions` / `Telemetry sessions`[1],
+                n = `Telemetry sessions`)])
+tc$ch_funnel[, text := paste0(label, "<br>", group, ": ", percent(value, 0.1), " (", num(n), " sessions)")]
+tc$loaded <- te[, .(loaded = mean(loaded_data), demo = mean(demo_data[loaded_data]))]
+
+# Downloads by name: every download click is one request in nginx and one
+# event in telemetry, so here the counts are downloads, not sessions
+ng_dl <- app_actions[app_group == "iDEP 2.5.0" & action == "Download" & as.Date(time) %in% check_days$day,
+                     .(nginx = .N), by = name]
+te_dl <- tele_dl[day %in% check_days$day, .(Telemetry = .N), by = name]
+dl <- merge(ng_dl, te_dl, by = "name", all = TRUE)
+dl[is.na(nginx), nginx := 0L][is.na(Telemetry), Telemetry := 0L]
+prefix_tab <- c(load_data = "Load data", pre_process = "Pre-process", clustering = "Clustering",
+                pca = "PCA", deg = "DEG", pathway = "Pathway", bicluster = "Bicluster",
+                network = "Network", genome = "Genome")
+dl[, `Part of the app` := fcoalesce(unname(prefix_tab[sub("-.*$", "", name)]), "Other")]
+dl[, `nginx per telemetry download` := fifelse(Telemetry > 0, round(nginx / Telemetry, 2), NA_real_)]
+setnames(dl, c("name", "nginx", "Telemetry"), c("Download", "nginx downloads", "Telemetry downloads"))
+setcolorder(dl, c("Download", "Part of the app"))
+tc$downloads <- dl[order(-`Telemetry downloads`, -`nginx downloads`)]
+tc$dl_overview <- data.table(
+  ` ` = c("Downloads", "Download names"),
+  nginx = c(sum(dl$`nginx downloads`), dl[`nginx downloads` > 0, .N]),
+  Telemetry = c(sum(dl$`Telemetry downloads`), dl[`Telemetry downloads` > 0, .N]),
+  `In both` = c(NA, dl[`nginx downloads` > 0 & `Telemetry downloads` > 0, .N]))
+# Download requests that failed on the server (500: the download crashed)
+dl_req <- human[app_group == "iDEP 2.5.0" & grepl("/session/[^/]+/download/", path) &
+                as.Date(time) %in% check_days$day]
+tc$dl_failed <- dl_req[, .(requests = .N, failed = sum(status >= 400), crashed = sum(status == 500))]
+tc$ch_parts <- dl[, .(nginx = sum(`nginx downloads`), Telemetry = sum(`Telemetry downloads`)),
+                  by = .(label = `Part of the app`)]
+tc$ch_parts <- melt(tc$ch_parts, id.vars = "label", variable.name = "group", value.name = "value")
+tc$ch_parts[, text := paste0(label, "<br>", group, ": ", num(value), " downloads")]
+
+# Session length (minutes from first to last request / event)
+len_row <- function(x, what) data.table(Source = what, Sessions = length(x),
+  `Under 1 minute` = pct(mean(x < 1)), `25%` = round(quantile(x, 0.25), 1),
+  Median = round(median(x), 1), `75%` = round(quantile(x, 0.75)), `90%` = round(quantile(x, 0.9)))
+tc$length <- rbind(len_row(ng$minutes, "nginx app sessions"), len_row(te$minutes, "Telemetry sessions"))
+
+# Time of day (UTC): share of each source's sessions that start in each hour
+tc$ch_hours <- rbind(ng[, .(group = "nginx", hour = hour(start))], te[, .(group = "Telemetry", hour = hour(start))])
+tc$ch_hours <- tc$ch_hours[, .N, by = .(group, hour)][, value := N / sum(N), by = group]
+tc$ch_hours[, text := paste0(sprintf("%02d:00 UTC", hour), "<br>", group, ": ", percent(value, 0.1),
+                             " of sessions (", num(N), ")")]
+
+# Browsers. Telemetry reports Edge and most other Chromium browsers as
+# Chrome, so nginx's user agents are grouped the same way.
+ng_ua <- human[app_group == "iDEP 2.5.0" & container %chin% ng$container,
+               .(ua = user_agent[1]), by = container]
+ng_ua[, browser := fcase(grepl("OPR/|Opera", ua), "Opera", grepl("Firefox/|FxiOS/", ua), "Firefox",
+                         grepl("Chrome/|CriOS/", ua), "Chrome", grepl("Safari/", ua), "Safari",
+                         default = "Other")]
+te[, browser_family := fifelse(sub(" .*", "", browser) %chin% c("Chrome", "Safari", "Firefox", "Opera"),
+                               sub(" .*", "", browser), "Other")]
+tc$ch_browsers <- rbind(ng_ua[, .(group = "nginx", label = browser)],
+                        te[, .(group = "Telemetry", label = browser_family)])
+tc$ch_browsers <- tc$ch_browsers[, .N, by = .(group, label)][, value := N / sum(N), by = group]
+tc$ch_browsers[, text := paste0(label, "<br>", group, ": ", percent(value, 0.1), " of sessions (", num(N), ")")]
+```
+
+```{r}
+#| label: telemetry-link
+#| include: false
+
+# ---- Link each telemetry session to the nginx app session it ran in ----
+# Telemetry has no address, but both sources see the same moment: when the
+# app's live connection (websocket) closes. nginx writes the websocket line
+# to its log when the connection CLOSES (its time is the end, not the start),
+# and telemetry's last event (logout) is written as the session closes.
+# nginx times are whole seconds, telemetry's have fractions, so the two
+# usually differ by under a second.
+#
+# A telemetry session is linked to a websocket when:
+#   1. the websocket is iDEP 2.5.0's and closed within 2 seconds of the
+#      telemetry session's last event, and
+#   2. its app container had started before the telemetry session did
+#      (5 seconds of slack), so the app was already open.
+# Most telemetry sessions have exactly one such websocket. When several
+# telemetry sessions and websockets close within the same few seconds, each
+# telemetry session takes the closest one still free (each websocket is
+# used once). The link is kept in memory only; the report shows totals.
+lk <- list()
+link_window <- 2   # seconds
+
+# Telemetry sessions that start and end inside a log
+tl <- tele[log_periods, on = .(start >= from, end <= to), nomatch = NULL,
+           .(session, t_start = x.start, t_end = x.end, browser, log = i.log)]
+
+# Every iDEP 2.5.0 websocket, kept or removed by the bot filter
+ws <- requests[app == "idep250" & status == 101 & !is.na(container),
+               .(container, ws_time = time, user_agent, removed_by)]
+ws[, ws_id := .I]
+c_start <- requests[app == "idep250" & !is.na(container), .(c_start = min(time)), by = container]
+ws[c_start, on = "container", c_start := i.c_start]
+
+# Candidates: rules 1 and 2
+tl[, `:=`(lo = t_end - link_window, hi = t_end + link_window)]
+cand <- ws[tl, on = .(ws_time >= lo, ws_time <= hi), nomatch = NULL,
+           .(session, ws_id, container, c_start = x.c_start, t_start = i.t_start, t_end = i.t_end,
+             offset = as.numeric(difftime(x.ws_time, i.t_end, units = "secs")),
+             user_agent, browser, removed_by)][c_start <= t_start + 5]
+cand[, n_ws := .N, by = session]       # websockets this telemetry session could be
+cand[, n_tele := .N, by = ws_id]       # telemetry sessions this websocket could be
+
+# Clear cases: one websocket, claimed by no other telemetry session
+link <- cand[n_ws == 1 & n_tele == 1][, how := "One possible connection"]
+# The rest: closest first, each telemetry session and websocket used once
+rest <- cand[!(n_ws == 1 & n_tele == 1)][order(abs(offset))]
+used_s <- new.env(); used_w <- new.env(); keep <- logical(nrow(rest))
+for (i in seq_len(nrow(rest))) {
+  s <- rest$session[i]; w <- as.character(rest$ws_id[i])
+  if (is.null(used_s[[s]]) && is.null(used_w[[w]])) {
+    keep[i] <- TRUE; used_s[[s]] <- TRUE; used_w[[w]] <- TRUE
+  }
+}
+link <- rbind(link, rest[keep][, how := "Closest of several"])
+
+# Check: the browser telemetry reports should be the one in nginx's user agent
+ua_family <- function(ua) fcase(grepl("OPR/|Opera", ua), "Opera", grepl("Firefox/|FxiOS/", ua), "Firefox",
+                                grepl("Chrome/|CriOS/", ua), "Chrome", grepl("Safari/", ua), "Safari",
+                                default = "Other")
+link[, same_browser := is.na(browser) | sub(" .*", "", browser) == ua_family(user_agent)]
+
+n_tl <- nrow(tl)
+lk$summary <- data.table(
+  Step = c("Telemetry sessions inside the logs", "Linked: only one possible connection",
+           "Linked: closest of several", "Not linked"),
+  `Telemetry sessions` = c(n_tl, link[how == "One possible connection", .N],
+                           link[how == "Closest of several", .N], n_tl - nrow(link)))
+lk$summary[, Share := pct(`Telemetry sessions` / n_tl)]
+lk$checks <- link[, .(`Linked sessions` = .N, `Same browser in both` = pct(mean(same_browser)),
+                      `Median gap (seconds)` = round(median(offset), 2),
+                      `Within 1 second` = pct(mean(abs(offset) <= 1))), keyby = .(How = how)]
+lk$removed <- link[!is.na(removed_by), .N, keyby = .(`Removed by` = removed_by)]
+lk$per_log <- link[tl, on = "session", nomatch = NULL][, .(`Linked` = .N), keyby = log][
+  tl[, .(`Inside the log` = .N), keyby = log], on = "log"][, Share := pct(Linked / `Inside the log`)]
+lk$per_log[, log := log_lab[as.character(log)]]
+setnames(lk$per_log, "log", "Log")
+
+# Gap between the two clocks, for the chart
+lk$offsets <- link[, .(gap = round(offset, 1))][, .N, by = gap][order(gap)]
+
+# ---- Telemetry details by area ----
+# Each linked telemetry session gets its nginx app session's area, network,
+# traffic source and returning flag. Only sessions kept by the bot filter.
+tlink <- tele[link[is.na(removed_by), .(session, container)], on = "session"]
+tlink[sessions, on = "container", `:=`(
+  country = i.country, network_type = i.network_type, asn_org = i.asn_org, source = i.source,
+  returning = i.returning, in_several_logs = i.in_several_logs, ip_id = i.ip_id)]
+tlink <- tlink[!is.na(country)]
+lk$n_linked_area <- nrow(tlink)
+
+# How far sessions get. "Loaded data" is out of all sessions; the rest are
+# out of the sessions that loaded data (the analysis tabs show nothing before).
+depth <- function(d, by, min_n = 1) {
+  out <- d[, .(
+    `Telemetry sessions`  = .N,
+    `Loaded data`         = mean(loaded_data),
+    `Used a demo`         = mean(demo_data[loaded_data]),
+    `Reached DEG`         = mean(reached_deg[loaded_data]),
+    `Reached Pathway`     = mean(reached_pathway[loaded_data]),
+    `Downloaded`          = mean(downloaded[loaded_data]),
+    `Error message`       = mean(had_error[loaded_data]),
+    `Crashed`             = mean(crashed[loaded_data]),
+    `Sessions with data`  = sum(loaded_data)), by = by][`Sessions with data` >= min_n]
+  out[order(-`Telemetry sessions`)]
+}
+pct_cols <- function(d) {
+  d <- copy(d)
+  cols <- c("Loaded data", "Used a demo", "Reached DEG", "Reached Pathway", "Downloaded",
+            "Error message", "Crashed")
+  d[, (cols) := lapply(.SD, pct), .SDcols = cols]
+  # group columns first, then sessions, loaded data, sessions with data, the shares
+  first <- setdiff(names(d), c(cols, "Telemetry sessions", "Sessions with data"))
+  setcolorder(d, c(first, "Telemetry sessions", "Loaded data", "Sessions with data"))
+  d
+}
+lk$all          <- depth(tlink, NULL)
+lk$network_type <- depth(tlink, "network_type")
+setnames(lk$network_type, "network_type", "Network type")
+lk$source       <- depth(tlink, "source", min_n = 30)
+setnames(lk$source, "source", "Came from")
+tlink[, conn_kind := fifelse(returning, "Returning (apps on 2+ days)", "One day only")]
+lk$returning    <- depth(tlink, "conn_kind")
+setnames(lk$returning, "conn_kind", "Shared connection")
+lk$country      <- depth(tlink, "country", min_n = 100)
+setnames(lk$country, "country", "Country")
+tlink[, Network := net_name(asn_org)]
+lk$universities <- depth(tlink[network_type == "University / research"], "Network", min_n = 20)
+
+# Charts: Pathway by country, downloads by traffic source
+lk$ch_country <- lk$country[, .(label = Country, value = `Reached Pathway`,
+  text = paste0(Country, ": ", percent(`Reached Pathway`, 0.1), " of ", num(`Sessions with data`),
+                " sessions with data reached Pathway"))]
+lk$ch_source <- lk$source[, .(label = as.character(`Came from`), value = Downloaded,
+  text = paste0(`Came from`, ": ", percent(Downloaded, 0.1), " of ", num(`Sessions with data`),
+                " sessions with data downloaded something"))]
+
+# One share from a depth table, for the text: lkp(lk$country, "Country", "GB", "Used a demo")
+lkp <- function(tab, key_col, key, col) percent(tab[get(key_col) == key][[col]], 0.1)
+
+# Are the sessions that couldn't be linked different? (telemetry measures only)
+tl_all <- tele[tl[, .(session)], on = "session"]
+tl_all[, Linked := fifelse(session %chin% link$session, "Linked", "Not linked")]
+lk$linked_vs_not <- depth(tl_all, "Linked")
+
+# Resets and reloads: telemetry sessions per nginx app session
+lk$per_container <- tlink[, .N, by = container][, .(`App sessions` = .N),
+  keyby = .(`Telemetry sessions in it` = fifelse(N >= 5, "5 or more", as.character(N)))]
+lk$per_container[, Share := pct(`App sessions` / sum(`App sessions`))]
 ```
 
 ```{r}
@@ -880,6 +1154,11 @@ tiles(`App sessions` = num(n_sess),
 - **Old iDEP versions** are still `r percent(old$share, 1)` of iDEP sessions,
   falling between the logs; `r percent(old$only_old, 1)` of the connections
   that use them never opened iDEP 2.5.0 (see the **Old iDEP** tab).
+- **Telemetry linked to nginx:** `r pct(nrow(link) / n_tl)` of iDEP 2.5.0's
+  telemetry sessions could be matched to their nginx app session by the
+  time they closed, which shows what people do in the app by area (see
+  **Telemetry by area**). For example, UK sessions use demo data far more
+  often, and returning connections bring their own data and crash less.
 
 ### App sessions per day
 
@@ -1366,6 +1645,406 @@ tbl(feat$shinygo_top, first_width = 220)
 
 :::
 
+## Telemetry
+
+iDEP 2.5.0 also logs its own sessions (**telemetry**). This tab puts it
+next to nginx on the days both sources cover,
+`r paste(check_lab$period, collapse = " and ")`, 2026 (UTC). Telemetry has
+no address, so this tab compares totals and shares; the **Telemetry by
+area** tab links the two session by session. The units differ a little: an **nginx app
+session** is one app container, while a page reload or Reset inside it
+starts a new **telemetry session**, so telemetry counts more sessions.
+
+```{r}
+#| echo: false
+tiles(`Daily correlation` = cs("Correlation with telemetry (daily)", "nginx, after bot removal"),
+      `Telemetry sessions per nginx app session` =
+        round(cs("Telemetry total", "nginx, after bot removal") / cs("nginx total", "nginx, after bot removal"), 2),
+      `nginx download requests per telemetry download` =
+        round(sum(tc$downloads$`nginx downloads`) / sum(tc$downloads$`Telemetry downloads`), 2),
+      `Telemetry download names nginx also sees` =
+        percent(tc$dl_overview$`In both`[2] / tc$dl_overview$Telemetry[2], 1))
+```
+
+**Key findings**
+
+- **nginx and telemetry see the same people.** The cleaned nginx sessions
+  follow telemetry day by day, and the time of day and the browsers match
+  closely. So the bot filter keeps the real iDEP 2.5.0 users and little
+  else.
+- **nginx misses most Pathway use:** `r tc$funnel[Step == "Reached Pathway", "nginx share"][[1]]`
+  of nginx app sessions show Pathway, against
+  `r tc$funnel[Step == "Reached Pathway", "Telemetry share"][[1]]` of telemetry
+  sessions that opened the tab. nginx only sees Pathway through its
+  downloads.
+- **Pre-process looks higher in nginx**
+  (`r tc$funnel[Step == "Reached Pre-process", "nginx share"][[1]]` vs
+  `r tc$funnel[Step == "Reached Pre-process", "Telemetry share"][[1]]`): nginx
+  counts the Pre-process gene table loading, which probably happens as soon
+  as data loads, while telemetry counts opening the tab. Telemetry's share is
+  also lowered by the empty sessions a Reset or reload leaves behind.
+- **Downloads have the same names in both.** Every download name in
+  telemetry also shows up in nginx. The `r tc$dl_overview$nginx[2] - tc$dl_overview$"In both"[2]`
+  names only nginx sees are rare PDF / SVG versions of a few plots, which
+  telemetry doesn't seem to log. nginx counts more download requests, partly
+  because `r percent(tc$dl_failed$failed / tc$dl_failed$requests, 0.1)` of them failed
+  (`r num(tc$dl_failed$crashed)` with a server error: the download crashed).
+- **Telemetry sessions are shorter** (median
+  `r tc$length$Median[2]` vs `r tc$length$Median[1]` minutes): an nginx app
+  session runs until the tab closes, while a telemetry session ends at a
+  Reset or reload.
+
+### App sessions per day
+
+```{r}
+#| echo: false
+ptly(info$compare_plot, 360, legend = "outside")
+```
+
+### Step by step: iDEP 2.5.0
+
+Share of each source's sessions that reached each step. nginx sees
+Pre-process and DEG through their gene tables and Pathway only through its
+downloads. Telemetry sees each tab being opened. Telemetry also shows that
+`r percent(tc$loaded$loaded, 1)` of its sessions loaded data, and
+`r percent(tc$loaded$demo, 1)` of those used a demo data set (nginx can't
+tell a demo from your own data).
+
+```{r}
+#| echo: false
+pair_bars(tc$ch_funnel, "Share of sessions", lv = step_names)
+```
+
+<details><summary>Numbers</summary>
+
+```{r}
+#| echo: false
+kable(tc$funnel, format.args = list(big.mark = ","))
+```
+
+</details>
+
+### Downloads by part of the app
+
+Download clicks (not sessions): one nginx request or one telemetry event
+each.
+
+```{r}
+#| echo: false
+pair_bars(tc$ch_parts, "Downloads", pct_axis = FALSE,
+          lv = tc$ch_parts[group == "Telemetry"][order(-value), label])
+```
+
+```{r}
+#| echo: false
+old_na <- options(knitr.kable.NA = "")
+kable(tc$dl_overview, format.args = list(big.mark = ","))
+options(old_na)
+```
+
+<details><summary>Every download name</summary>
+
+```{r}
+#| echo: false
+tbl(tc$downloads, first_width = 320)
+```
+
+</details>
+
+### Time of day
+
+Share of each source's sessions starting in each hour (UTC).
+
+```{r}
+#| echo: false
+p <- ggplot(tc$ch_hours, aes(hour, value, colour = group, group = group, text = text)) +
+  geom_line(linewidth = 0.7) + geom_point(size = 1.6) +
+  scale_colour_manual(values = src_cols2) +
+  scale_x_continuous(breaks = seq(0, 23, 3), labels = sprintf("%02d:00", seq(0, 23, 3))) +
+  scale_y_continuous(limits = c(0, NA), labels = percent) +
+  labs(x = "Hour (UTC)", y = "Share of sessions") + theme_report("y")
+ptly(p, 320, legend = "outside")
+```
+
+### Session length
+
+Minutes from the first to the last request (nginx) or event (telemetry).
+
+```{r}
+#| echo: false
+kable(tc$length, format.args = list(big.mark = ","))
+```
+
+### Browsers
+
+Telemetry reports Edge and most other Chromium browsers as Chrome, so nginx
+is grouped the same way.
+
+```{r}
+#| echo: false
+pair_bars(tc$ch_browsers, "Share of sessions",
+          lv = tc$ch_browsers[group == "Telemetry"][order(-value), label], height = 300)
+```
+
+### What only one source can see
+
+| Only nginx | Only telemetry |
+|---|---|
+| Where people are: country, city, network, university | Every tab opened, and for how long |
+| Who comes back on another day or in another log | Settings people change |
+| ShinyGO and the old iDEP versions | Errors and crashes, and where they happen |
+| Traffic sources: search, AI assistants, course sites | Own data vs demo data, species |
+| Database downloads for local installs | Links clicked inside the app |
+| Failed requests (server errors, give-ups) | Each session after a Reset, on its own |
+
+## Telemetry by area
+
+The **Telemetry** tab compared the two sources only in totals. This tab
+goes one step further: it **links each telemetry session to the nginx app
+session it ran in**. Telemetry knows *what* someone did in iDEP 2.5.0 (tabs,
+demo data, errors, crashes) but not *where* they are; nginx knows the
+country, network and traffic source but little about what happened inside
+the app. Linked, we can ask questions neither source answers alone, such as
+"do universities get further in the app?" or "does traffic from ChatGPT
+crash more often?".
+
+```{r}
+#| echo: false
+tiles(`Telemetry sessions linked` = pct(nrow(link) / n_tl),
+      `Linked sessions with an area` = num(lk$n_linked_area),
+      `Same browser in both sources` = pct(mean(link$same_browser)),
+      `Linked sessions the bot filter had removed` = num(sum(lk$removed$N)))
+```
+
+### How the link works
+
+Telemetry has no address, so there is no shared ID to join on. What both
+sources do share is **a moment in time: when the app closes**.
+
+- When iDEP 2.5.0 opens in a browser, the page opens a **live connection**
+  (a websocket) to the server. It stays open while the app is in use.
+- nginx writes that live connection to its log **when it closes**, so the
+  time on its log line is the moment the app session ended. nginx's times are
+  in whole seconds.
+- Telemetry writes its last event (`logout`) as the same app session closes,
+  with fractions of a second.
+
+So the end of a telemetry session and the closing of its live connection
+should fall within about a second of each other. For example: a telemetry
+session logs out at 14:03:27.6 UTC, and nginx logs a live connection for
+`/idep/` closing at 14:03:27. If no other iDEP 2.5.0 connection closed within
+those seconds, they must be the same session.
+
+**The rules.** A telemetry session is linked to an nginx live connection when:
+
+1. the connection is iDEP 2.5.0's and closed **within `r link_window` seconds**
+   of the telemetry session's last event, and
+2. its app had started **before** the telemetry session started (5 seconds of
+   slack), so the app was already open when telemetry began.
+
+Most telemetry sessions have exactly **one** connection that fits, and that
+connection fits no other telemetry session: those links are clear. When
+several sessions close within the same few seconds (busy moments, a class
+working together), each telemetry session takes **the closest connection
+still free**, and each connection is used only once.
+
+**Why one app session can hold several telemetry sessions.** A page reload
+or iDEP's Reset button starts a new telemetry session and a new live
+connection inside the same app container. Each one is linked on its own, so
+an nginx app session can end up with several telemetry sessions (see the
+last table on this tab).
+
+### How well it works
+
+```{r}
+#| echo: false
+kable(lk$summary, format.args = list(big.mark = ","))
+kable(lk$per_log, format.args = list(big.mark = ","))
+```
+
+Three checks say the links are right:
+
+- **The browser matches.** Telemetry records the browser on its own, and nginx
+  sees it in the user agent. They agree for
+  `r lk$checks[How == "One possible connection", "Same browser in both"][[1]]`
+  of the clear links and
+  `r lk$checks[How == "Closest of several", "Same browser in both"][[1]]` of the
+  closest-of-several ones. A wrong link would often pair different browsers.
+- **The clocks line up tightly.** The chart below shows the gap between the
+  two times for every link. Almost all fall between −1 and 0 seconds: nginx
+  rounds its time *down* to the whole second, so its time is a fraction of a
+  second *earlier* than telemetry's. Links were allowed up to ±`r link_window`
+  seconds, but very few needed it.
+- **Real people pass the bot filter.** Telemetry only runs in a real browser.
+  Of the linked telemetry sessions, only `r num(sum(lk$removed$N))` had been
+  removed by nginx's bot filter, so the filter almost never removes a real
+  iDEP user.
+
+```{r}
+#| echo: false
+p <- ggplot(lk$offsets, aes(gap, N, text = paste0(gap, " s: ", num(N), " links"))) +
+  geom_col(fill = one_col, width = 0.08) +
+  scale_x_continuous(breaks = seq(-2, 2, 0.5)) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "nginx time minus telemetry time (seconds)", y = "Linked sessions") + theme_report("y")
+ptly(p, 280)
+```
+
+<details><summary>The checks per kind of link</summary>
+
+```{r}
+#| echo: false
+kable(lk$checks, format.args = list(big.mark = ","))
+kable(lk$removed, format.args = list(big.mark = ","))
+```
+
+</details>
+
+**What isn't linked.** `r lk$summary[Step == "Not linked", Share]` of the
+telemetry sessions inside the logs found no connection closing within
+`r link_window` seconds. Likely reasons: the connection dropped and the
+browser reconnected, so the last connection closed later than telemetry's
+last event; or the server's two clocks drifted for a moment. These sessions
+are left out below. Compared with the linked ones (telemetry measures only):
+
+```{r}
+#| echo: false
+kable(pct_cols(lk$linked_vs_not), format.args = list(big.mark = ","))
+```
+
+The sessions that couldn't be linked are a little **busier** (more of them
+loaded data: `r lkp(lk$linked_vs_not, "Linked", "Not linked", "Loaded data")`
+vs `r lkp(lk$linked_vs_not, "Linked", "Linked", "Loaded data")`). That fits the
+reconnect explanation: a long working session is more likely to drop its
+connection and reconnect at some point. They are only
+`r lk$summary[Step == "Not linked", Share]` of sessions, so the tables below
+undercount the busiest use only slightly.
+
+**Privacy.** The link is made while the report renders and never saved.
+This tab only shows totals for groups (countries with at least 100 sessions
+with data, networks with at least 20), never single sessions.
+
+### What the numbers mean
+
+Each linked telemetry session gets its nginx app session's country,
+network and traffic source. The measures come from telemetry:
+
+- **Loaded data:** share of all telemetry sessions that loaded a data set
+  (their own or a demo). Many sessions never do: someone looks around, or a
+  Reset leaves an empty session behind.
+- The rest are shares of the **sessions with data**, because the analysis
+  tabs show nothing before data is loaded: **Used a demo** (one of iDEP's
+  example data sets instead of their own), **Reached DEG** and **Reached
+  Pathway** (opened the tab), **Downloaded** anything, saw an **Error
+  message** the app survived, or **Crashed** (an error that ended the
+  session).
+
+Overall, `r pct(lk$all[["Loaded data"]])` of linked sessions loaded data;
+of those, `r pct(lk$all[["Reached DEG"]])` reached DEG,
+`r pct(lk$all[["Reached Pathway"]])` reached Pathway and
+`r pct(lk$all[["Crashed"]])` crashed.
+
+**Key findings**
+
+- **The UK uses demo data far more:**
+  `r lkp(lk$country, "Country", "GB", "Used a demo")` of UK sessions with data
+  used a demo, against `r pct(lk$all[["Used a demo"]])` overall (on the Jisc
+  research network,
+  `r percent(lk$universities[grepl("^Jisc", Network), "Used a demo"][[1]], 0.1)`).
+- **China rarely gets to Pathway:** `r lkp(lk$country, "Country", "CN", "Reached Pathway")`
+  of Chinese sessions with data, against `r pct(lk$all[["Reached Pathway"]])`
+  overall (the CERNET research network even less). The data doesn't say
+  why.
+- **Returning connections do more:** sessions from connections that came back
+  on another day use fewer demos
+  (`r lkp(lk$returning, "Shared connection", "Returning (apps on 2+ days)", "Used a demo")`
+  vs `r lkp(lk$returning, "Shared connection", "One day only", "Used a demo")`),
+  download more
+  (`r lkp(lk$returning, "Shared connection", "Returning (apps on 2+ days)", "Downloaded")`
+  vs `r lkp(lk$returning, "Shared connection", "One day only", "Downloaded")`) and crash less
+  (`r lkp(lk$returning, "Shared connection", "Returning (apps on 2+ days)", "Crashed")`
+  vs `r lkp(lk$returning, "Shared connection", "One day only", "Crashed")`): regulars
+  bring their own data and know the app.
+- **Universities load data more often**
+  (`r lkp(lk$network_type, "Network type", "University / research", "Loaded data")`
+  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Loaded data")`
+  for internet providers), and once data is loaded they go a little further
+  (Pathway `r lkp(lk$network_type, "Network type", "University / research", "Reached Pathway")`
+  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Reached Pathway")`).
+- **People from AI assistants download more:**
+  `r lkp(lk$source, "Came from", "AI assistant", "Downloaded")` of their sessions
+  with data, against `r lkp(lk$source, "Came from", "Direct / unknown", "Downloaded")`
+  for direct visits.
+- **Crashes are rare everywhere** (around `r pct(lk$all[["Crashed"]])` of
+  sessions with data). Differences between groups are a few sessions each,
+  so treat them as noise unless a group is large.
+
+### By type of network
+
+```{r}
+#| echo: false
+kable(pct_cols(lk$network_type), format.args = list(big.mark = ","))
+```
+
+### Returning or one-day connections
+
+**Returning** = the shared connection opened apps on 2+ different days.
+
+```{r}
+#| echo: false
+kable(pct_cols(lk$returning), format.args = list(big.mark = ","))
+```
+
+### By traffic source
+
+Where the app session came from (see the **Areas** tab). Share of sessions
+with data that downloaded something:
+
+```{r}
+#| echo: false
+hbar(lk$ch_source, xlab = "Share of sessions with data that downloaded", pct_axis = TRUE)
+```
+
+```{r}
+#| echo: false
+kable(pct_cols(lk$source), format.args = list(big.mark = ","))
+```
+
+### By country
+
+Countries with at least 100 linked sessions with data. Share of sessions
+with data that reached Pathway:
+
+```{r}
+#| echo: false
+hbar(lk$ch_country, xlab = "Share of sessions with data that reached Pathway", pct_axis = TRUE)
+```
+
+```{r}
+#| echo: false
+tbl(pct_cols(lk$country), first_width = 90)
+```
+
+### University and research networks
+
+Networks with at least 20 linked sessions with data. Shared research
+networks carry many universities (see the **Universities** tab).
+
+```{r}
+#| echo: false
+tbl(pct_cols(lk$universities), first_width = 300)
+```
+
+### Telemetry sessions per app session
+
+How many telemetry sessions each linked nginx app session holds. More than
+one means a page reload or Reset started over inside the same app.
+
+```{r}
+#| echo: false
+kable(lk$per_container, format.args = list(big.mark = ","))
+```
+
 
 ## Data Wrangling
 
@@ -1697,14 +2376,15 @@ them is in app sessions per day.
 ### Cross-check with telemetry
 
 iDEP 2.5.0 also logs its own sessions (telemetry). The telemetry snapshot
-ends on Oct 24, so this check only covers the October log. Telemetry only runs in a
-real browser, so it has no bots. If nginx's cleaned iDEP 2.5.0 sessions per
+(`r tele_rds$source`) covers both logs, so the check runs on every
+full day of each log. Telemetry only runs in a real browser, so it has no bots. If nginx's cleaned iDEP 2.5.0 sessions per
 day follow telemetry's, the bot filter is doing its job. Telemetry can count
 a few more, because iDEP's Reset button starts a new telemetry session
 inside the same app session.
 
-`03_clean_telemetry.R` pulls each telemetry session's start time out of the
-telemetry database:
+`03_clean_telemetry.R` pulls one row per telemetry session out of the
+telemetry database (start, end, which steps it reached, browser), plus every
+download:
 
 ```{r}
 #| label: telemetry-sessions
@@ -1720,33 +2400,66 @@ The comparison runs here:
 #| echo: true
 ```
 
+### Compare with telemetry
+
+Tables for the **Telemetry** tab: the same iDEP 2.5.0 measures from nginx
+and from telemetry, on the days both cover. The steps use each source's own
+signals (nginx: gene tables and downloads; telemetry: tabs opened).
+Downloads are matched by name, which is the same in both.
+
+```{r}
+#| label: telemetry-compare-code
+#| ref.label: telemetry-compare
+#| eval: false
+#| echo: true
+```
+
+### Link telemetry sessions to nginx app sessions
+
+Tables for the **Telemetry by area** tab (which explains the method in
+words). Telemetry has no address, but nginx logs each live connection
+(websocket) when it closes, and telemetry's last event comes at the same
+moment. Each telemetry session is linked to the iDEP 2.5.0 connection that
+closed within 2 seconds of it, from an app that was already open; ties go to
+the closest free connection. The linked sessions then get their app
+session's country, network, traffic source and returning flag. The links
+exist only while the report renders.
+
+```{r}
+#| label: telemetry-link-code
+#| ref.label: telemetry-link
+#| eval: false
+#| echo: true
+```
+
 
 ## Data Wrangling Info
 
 Tables from each cleaning step, to see what was cleaned out.
 
-### Does the cleaning work? nginx vs telemetry (October log only)
+### Does the cleaning work? nginx vs telemetry
 
-iDEP 2.5.0 sessions per day, Oct 15–24 (UTC). Telemetry has no bots, so
-the cleaned nginx line should follow it. The telemetry snapshot ends on
-Oct 24, so the newer log can't be checked yet; that needs a newer
-telemetry export.
+iDEP 2.5.0 sessions per day (UTC) on the full days of each log,
+`r paste(check_lab$period, collapse = " and ")`. Telemetry has no bots, so
+the cleaned nginx line should follow it.
 
-**Result:** the cleaned nginx line follows telemetry day by day
-(correlation `r info$compare_stats[1, 2][[1]]`), and telemetry
-(`r num(sum(tel))` sessions) falls between nginx's two ways of counting:
-app containers (`r num(info$compare_stats[1, 3][[1]])`) undercount because a
+**Result:** in both logs the cleaned nginx line follows telemetry day by day
+(correlation `r paste(sapply(check_lab$period, function(p) cs("Correlation with telemetry (daily)", "nginx, after bot removal", p)), collapse = " and ")`),
+and telemetry (`r num(cs("Telemetry total", "nginx, after bot removal"))` sessions)
+falls between nginx's two ways of counting: app containers
+(`r num(cs("nginx total", "nginx, after bot removal"))`) undercount because a
 page reload or Reset starts a new session in the same container, and live
-connections (`r num(info$compare_stats[3, 3][[1]])`) overcount because
-automatic reconnects after network blips are included. Bot removal mostly
-cut traffic that wasn't in iDEP 2.5.0 to begin with; the
-`r percent(1 - info$compare_stats[1, 3][[1]] / info$compare_stats[2, 3][[1]], 1)`
+connections (`r num(cs("nginx total", "nginx live connections, after bot removal"))`)
+overcount because automatic reconnects after network blips are included.
+Bot removal mostly cut traffic that wasn't in iDEP 2.5.0 to begin with; the
+`r percent(1 - cs("nginx total", "nginx, after bot removal") / cs("nginx total", "nginx, before bot removal"), 1)`
 it removed here is mostly app sessions that never went live.
+
+The chart per day is in the **Telemetry** tab.
 
 ```{r}
 #| echo: false
-ptly(info$compare_plot, 360, legend = "outside")
-kable(info$compare_stats)
+kable(info$compare_stats, format.args = list(big.mark = ","))
 ```
 
 <details><summary>Daily numbers</summary>

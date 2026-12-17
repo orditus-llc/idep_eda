@@ -1,16 +1,23 @@
 # 03_clean_telemetry.R
 #
 # Step 3 of the nginx analysis: pull iDEP's own session log (telemetry) down
-# to one row per telemetry session with its start time. The report compares
-# it with nginx's cleaned iDEP 2.5.0 sessions to check the bot filter.
+# to one row per telemetry session: start, end, how far it got, browser. The
+# report compares it with nginx's cleaned iDEP 2.5.0 sessions (to check the
+# bot filter) and in its Telemetry tab.
 #
 # Run from anywhere:
 #   Rscript nginx_analysis/03_clean_telemetry.R [path/to/idep_telemetry_*.sqlite]
 # (defaults to TELEMETRY_DB, else the newest idep_telemetry_*.sqlite in
 #  telemetry_analysis/data_sets/; see paths.R)
 #
-# Writes telemetry_sessions_<snapshot date>.rds to the data folder: a table
-# with `session` (telemetry's own random ID), `start` (UTC) and `day`.
+# Writes telemetry_sessions_<snapshot date>.rds to the data folder, a list:
+#   sessions:  `session` (telemetry's own random ID), `start`, `end` (UTC),
+#              `minutes`, `day`, flags uploaded / loaded_data / demo_data /
+#              reached_preprocess / reached_deg / reached_pathway / downloaded /
+#              had_error / crashed,
+#              and `browser` (e.g. "Chrome 151")
+#   downloads: `session`, `time`, `day`, `name` (the app's download ID)
+#   source:    the telemetry file's name
 #
 # Packages: data.table, DBI, RSQLite
 #   install.packages(c("data.table", "DBI", "RSQLite"))
@@ -46,15 +53,50 @@ out_path <- file.path(data_dir, sub(r'(^idep_telemetry_(.*)\.sqlite$)', r'(telem
 
 # ---- telemetry-sessions ----
 
-# Start of each telemetry session (event_log.time is in epoch seconds)
+# One row per telemetry session: start and end (event_log.time is in epoch
+# seconds), and how far it got. `details` is JSON whose values are one-item
+# lists, so values are read with $.key[0]. A tab counts as reached when the
+# session switched to it (`input` event with id "navbar"); before the first
+# switch everyone is on the Data tab. An error with fatal = "TRUE" crashed the
+# session; "FALSE" is an error message the app showed and survived.
 con <- dbConnect(SQLite(), telemetry_db, flags = SQLITE_RO)  # read-only
-tele <- as.data.table(dbGetQuery(con, "SELECT session, MIN(time) AS start FROM event_log GROUP BY session"))
-dbDisconnect(con)
-tele[, start := as.POSIXct(start, origin = "1970-01-01", tz = "UTC")]
-tele[, day := as.Date(start)]
-setattr(tele, "source", basename(telemetry_db))
+tele <- as.data.table(dbGetQuery(con, "
+  SELECT session,
+         MIN(time) AS start,
+         MAX(time) AS end,
+         MAX(type = 'file_upload') AS uploaded,
+         MAX(type = 'data_loaded') AS loaded_data,
+         MAX(type = 'data_loaded' AND json_extract(details, '$.source[0]') = 'demo') AS demo_data,
+         MAX(type = 'input' AND json_extract(details, '$.id[0]') = 'navbar'
+             AND json_extract(details, '$.value[0]') = 'Prep') AS reached_preprocess,
+         MAX(type = 'input' AND json_extract(details, '$.id[0]') = 'navbar'
+             AND json_extract(details, '$.value[0]') = 'DEG') AS reached_deg,
+         MAX(type = 'input' AND json_extract(details, '$.id[0]') = 'navbar'
+             AND json_extract(details, '$.value[0]') = 'Pathway') AS reached_pathway,
+         MAX(type = 'download') AS downloaded,
+         MAX(type = 'error' AND json_extract(details, '$.fatal[0]') = 'FALSE') AS had_error,
+         MAX(type = 'error' AND json_extract(details, '$.fatal[0]') = 'TRUE') AS crashed,
+         MAX(CASE WHEN type = 'browser' THEN json_extract(details, '$.value[0]') END) AS browser
+  FROM event_log GROUP BY session"))
 
-saveRDS(tele, out_path)
-message(sprintf("Saved %s: %s telemetry sessions, %s to %s",
+# Every download, by the app's name for it (the same names nginx sees)
+downloads <- as.data.table(dbGetQuery(con, "
+  SELECT session, time, json_extract(details, '$.id[0]') AS name
+  FROM event_log WHERE type = 'download'"))
+dbDisconnect(con)
+
+flags <- c("uploaded", "loaded_data", "demo_data", "reached_preprocess", "reached_deg",
+           "reached_pathway", "downloaded", "had_error", "crashed")
+tele[, (flags) := lapply(.SD, as.logical), .SDcols = flags]
+tele[, `:=`(start = as.POSIXct(start, origin = "1970-01-01", tz = "UTC"),
+            end   = as.POSIXct(end,   origin = "1970-01-01", tz = "UTC"))]
+tele[, minutes := as.numeric(difftime(end, start, units = "mins"))]
+tele[, day := as.Date(start)]
+downloads[, time := as.POSIXct(time, origin = "1970-01-01", tz = "UTC")]
+downloads[, day := as.Date(time)]
+
+out <- list(sessions = tele, downloads = downloads, source = basename(telemetry_db))
+saveRDS(out, out_path)
+message(sprintf("Saved %s: %s telemetry sessions and %s downloads, %s to %s",
                 basename(out_path), format(nrow(tele), big.mark = ","),
-                min(tele$day), max(tele$day)))
+                format(nrow(downloads), big.mark = ","), min(tele$day), max(tele$day)))
