@@ -28,7 +28,8 @@ comes back, based on the server's nginx access logs. The report is
 2. Download the free DB-IP Lite databases (city and ASN, CSV) from
    <https://db-ip.com/db/lite.php>:
    `dbip-city-lite-YYYY-MM.csv.gz` and `dbip-asn-lite-YYYY-MM.csv.gz`.
-3. Add a secret salt to your **user** `.Renviron`. On Windows R reads
+3. Add a secret salt to your **user** `.Renviron`. The shared salt is on the Orditus shared google drive, under Internships/Thomas.
+4.  On Windows R reads
    `C:\Users\<you>\Documents\.Renviron`; elsewhere it's `~/.Renviron`.
    ```r
    salt <- paste(openssl::rand_bytes(32), collapse = "")
@@ -40,7 +41,7 @@ comes back, based on the server's nginx access logs. The report is
    the same `ip_id` for the same IP in every log, which is what makes
    "returning" work across snapshots. Never put it in a script, commit or
    message.
-4. Optional: tell the scripts where your files are, in the same `.Renviron`.
+5. Optional: tell the scripts where your files are, in the same `.Renviron`.
    Anything not set defaults to `nginx_analysis/data_sets/` (gitignored).
    ```
    NGINX_RAW_DIR=<folder with the raw logs, nginx_log_*.txt>
