@@ -369,7 +369,7 @@ error_incidents <- events |>
 count(error_incidents, tab, error_type)
 ```
 
-## Initial Insights
+## Insights
 
 ::: {.panel-tabset}
 

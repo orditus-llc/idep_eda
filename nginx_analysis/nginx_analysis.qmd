@@ -2468,8 +2468,7 @@ kable(tg$sessions, format.args = list(big.mark = ","),
 - So telemetry **undercounts** iDEP 2.5.0 use somewhat, in sessions as well
   as downloads. The data doesn't say why. Possible reasons: a way to turn
   telemetry off (the app has an "information we collect" page), or
-  telemetry failing to start for some sessions. A question for the iDEP
-  team.
+  telemetry failing to start for some sessions. 
 
 ### What only one source can see
 
@@ -2651,13 +2650,6 @@ of those, `r pct(lk$all[["Reached DEG"]])` reached DEG,
   vs `r lkp(lk$returning, "Shared connection", "One day only", "Crashed")`). They
   already do so on their first day, so it's who comes back, not practice
   (see **Deep dives**).
-- **Universities load data more often**
-  (`r lkp(lk$network_type, "Network type", "University / research", "Loaded data")`
-  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Loaded data")`
-  for internet providers). They also reach Pathway more often
-  (`r lkp(lk$network_type, "Network type", "University / research", "Reached Pathway")`
-  vs `r lkp(lk$network_type, "Network type", "Internet provider / other", "Reached Pathway")`),
-  but that part comes from which countries they are in (see **Deep dives**).
 - **People from AI assistants download more:**
   `r lkp(lk$source, "Came from", "AI assistant", "Downloaded")` of their sessions
   with data, against `r lkp(lk$source, "Came from", "Direct / unknown", "Downloaded")`
@@ -3028,97 +3020,6 @@ visit.
 kable(dd$rt_back, format.args = list(big.mark = ","))
 ```
 
-</details>
-
-### Universities
-
-**The finding:** telemetry sessions from university and research networks
-load data more often than sessions from internet providers (home, mobile
-and company networks), and once data is loaded they go a little further,
-e.g. to Pathway. Why?
-
-Universities and internet providers don't come from the same countries: a
-third of the university sessions are from Japan, and many internet-provider
-sessions are from China. So each comparison is also made as if the
-internet-provider sessions came from the **same countries as the university
-sessions** (each country's share, weighted by its number of university
-sessions).
-
-```{r}
-#| echo: false
-tiles(`Loaded data: universities vs internet providers` =
-        paste(pct(unv("Loaded data", 1)), "vs", pct(unv("Loaded data", 2))),
-      `Reached Pathway: universities` = pct(unv("Reached Pathway", 1)),
-      `Reached Pathway: internet providers` = pct(unv("Reached Pathway", 2)),
-      `Reached Pathway: internet providers, same countries` = pct(unv("Reached Pathway", 3)))
-```
-
-**Key findings**
-
-- **Going further is about countries, not universities.** Universities reach
-  Pathway in `r pct(unv("Reached Pathway", 1))` of sessions with data,
-  internet providers in `r pct(unv("Reached Pathway", 2))`. From the same
-  countries, internet providers would reach it in
-  `r pct(unv("Reached Pathway", 3))`, no less than universities. The same
-  holds for DEG and downloads (see the chart). Much of the gap is China:
-  Chinese internet providers are `r pct(dd$un$cn_isp)` of internet-provider
-  sessions (`r pct(dd$un$cn_uni)` of university ones), and only
-  `r pct(dd$un$cn_isp_pw)` of them reach Pathway (see **China and
-  Pathway**). Country by country it goes both ways: universities reach
-  Pathway more often in `r knitr::combine_words(dd$un$pw_up)`, and less
-  often in `r knitr::combine_words(dd$un$pw_down)`.
-- **Loading data is a real difference.** `r pct(unv("Loaded data", 1))` of
-  university sessions load data, against `r pct(unv("Loaded data", 2))` for
-  internet providers, and still `r pct(dd$un$ld_std)` from the same countries.
-  It isn't the time of day: `r pct(dd$un$office_u)` of university sessions
-  are in local office hours against `r pct(dd$un$office_i)`, but within
-  office hours the gap stays (`r pct(dd$un$office_ld_u)` vs
-  `r pct(dd$un$office_ld_i)`). It isn't phones either: only
-  `r pct(dd$un$mobile)` of sessions are on a phone or tablet.
-- **The gap is sessions that never try anything.** `r pct(dd$un$never_i)` of
-  internet-provider sessions never upload a file or load a demo, against
-  `r pct(dd$un$never_u)` at universities. Failed uploads are rare in both
-  (`r pct(dd$un$fail_i)` vs `r pct(dd$un$fail_u)`). The gap is biggest in
-  the first telemetry session of an app session (universities
-  `r pct(dd$un$first_u)`, internet providers `r pct(dd$un$first_i)` loaded
-  data); the sessions after a Reset or reload are closer
-  (`r pct(dd$un$later_u)` vs `r pct(dd$un$later_i)`).
-- **These aren't quick bounces.** Sessions without data last a median of
-  `r round(dd$un$nl_min_i)` minutes on internet providers and
-  `r round(dd$un$nl_min_u)` at universities. More people on internet
-  providers seem to look around iDEP without using it on their own data,
-  e.g. checking what it does before they need it. The data can't say who
-  they are.
-
-#### Universities, internet providers, and the same countries
-
-The third bar is the internet providers' share if their sessions came from
-the same countries as the university sessions. Loaded data is out of all
-sessions; the other measures are out of the sessions with data.
-
-```{r}
-#| echo: false
-pair_bars(dd$ch_un, "Share of sessions", lv = names(un_measures), cols = un_cols, height = 360)
-```
-
-#### Country by country
-
-Countries with at least 40 sessions with data from both kinds of network.
-
-```{r}
-#| echo: false
-kable(dd$un_ctry, format.args = list(big.mark = ","))
-```
-
-<details><summary>First session in the app session vs after a Reset or reload</summary>
-
-A Reset or page reload starts a new telemetry session inside the same app
-session (see **Telemetry by area**).
-
-```{r}
-#| echo: false
-kable(dd$un_first, format.args = list(big.mark = ","))
-```
 
 </details>
 
